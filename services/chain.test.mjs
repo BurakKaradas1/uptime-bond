@@ -253,6 +253,56 @@ test("registrations wait while an outage is open or unpaid", async () => {
   assert.equal(registry.waiting().length, 0);
 });
 
+test("a stuck registration does not hold back the payment of a new outage", async () => {
+  const contract = fakeContract();
+  contract.customers.push(addr(50));
+  const register = contract.registerBatch;
+  // Never mined: it ends only when the server gives up waiting.
+  contract.registerBatch = async (list, giveUp) => {
+    contract.open();
+    assert.equal(await giveUp(), true);
+    contract.decide();
+    contract.registerBatch = register;
+    return { hash: "0xstuck", block: null };
+  };
+  const registry = registryWith(2);
+  const w = worker(contract, registry);
+  await w.tick();
+  assert.equal(registry.waiting().length, 2); // not claimed as written
+  await w.tick();
+  assert.equal(contract.paid.length, 1);
+  assert.equal(registry.waiting().length, 0); // written once the payout is over
+});
+
+test("without a new outage the receipt is waited for", async () => {
+  const contract = fakeContract();
+  contract.customers.push(addr(50));
+  contract.open(); contract.decide(); // an old one, paid in the first step
+  const register = contract.registerBatch;
+  const answers = [];
+  contract.registerBatch = async (list, giveUp) => { answers.push(await giveUp()); return register(list); };
+  await worker(contract, registryWith(2)).tick();
+  assert.deepEqual(answers, [false]);
+});
+
+test("looks more often while an outage is open", async () => {
+  const contract = fakeContract();
+  contract.customers.push(addr(1));
+  contract.open();
+  let reads = 0;
+  const getOutage = contract.getOutage;
+  contract.getOutage = async (id) => { if (++reads === 4) contract.decide(); return getOutage(id); };
+  const started = Date.now();
+  let paidAfter = null;
+  const w = createWorker({
+    contract, registry: registryWith(0), now, log: silent, intervalMs: 1000, busyIntervalMs: 5,
+    onPayoutDone: () => { paidAfter = Date.now() - started; w.stop(); },
+  });
+  await w.run();
+  assert.equal(contract.paid.length, 1);
+  assert.ok(paidAfter < 1000, `paid after ${paidAfter} ms`); // three waits of intervalMs would take 3 seconds
+});
+
 test("a payment problem does not stop registrations and is logged once", async () => {
   const contract = fakeContract();
   contract.fail.nextOutageId = [new Error("rpc down"), new Error("rpc down")];
@@ -331,8 +381,8 @@ async function fakeNode(t, { refusal = "replacement transaction underpriced", ti
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  node.connect = (privateKey) => connectContract({
-    rpcUrl: `http://127.0.0.1:${server.address().port}`, privateKey, address: addr(9), chainId: 10143, receiptTimeoutMs: 200,
+  node.connect = (privateKey, receiptTimeoutMs = 200) => connectContract({
+    rpcUrl: `http://127.0.0.1:${server.address().port}`, privateKey, address: addr(9), chainId: 10143, receiptTimeoutMs,
   });
   return node;
 }
@@ -353,6 +403,35 @@ test("a payment takes the place of a stuck registration by paying a higher fee",
   await contract.payBatch(1n, 25n);
   assert.equal(node.mined[1].nonce, 1);
   assert.equal(node.mined[1].maxFeePerGas, stuck.maxFeePerGas);
+});
+
+test("gives up waiting for a registration and pays in its place", async (t) => {
+  const node = await fakeNode(t);
+  const contract = node.connect(generatePrivateKey(), 60_000);
+  node.mining = false;
+  let asked = 0;
+  const sent = await contract.registerBatch([addr(1)], async () => ++asked === 2);
+  assert.equal(sent.block, null);
+  node.mining = true;
+  await contract.payBatch(1n, 25n);
+  assert.equal(node.refused, 0);
+  assert.deepEqual(node.mined.map((tx) => tx.hash), [node.accepted[1].hash]);
+});
+
+test("does not wait for a payment whose place was taken by the earlier transaction", async (t) => {
+  const node = await fakeNode(t);
+  const contract = node.connect(generatePrivateKey(), 60_000);
+  node.mining = false;
+  await contract.registerBatch([addr(1)], async () => true);
+  const payment = contract.payBatch(1n, 25n);
+  payment.catch(() => {});
+  while (node.accepted.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+  node.mined.push(node.accepted[0]);
+  node.pool = null;
+  await assert.rejects(payment, /mined instead/);
+  node.mining = true;
+  await contract.payBatch(1n, 25n);
+  assert.deepEqual(node.mined.map((tx) => tx.nonce), [0, 1]);
 });
 
 test("a restarted server also replaces the transaction that was stuck before", async (t) => {
