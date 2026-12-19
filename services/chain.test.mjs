@@ -201,6 +201,24 @@ test("an unpaid older outage is finished even when a newer one is open", async (
   assert.equal(contract.paid.filter(([id]) => id === 2).length, 2);
 });
 
+test("tells when a payout is done, and a broken listener does not stop payments", async () => {
+  const contract = fakeContract();
+  contract.open(); contract.decide(); // nobody registered
+  contract.customers.push(addr(1), addr(2));
+  contract.open(); contract.outages[0].recovered = true;
+  const done = [];
+  const lines = [];
+  const onPayoutDone = (id) => { done.push([id, contract.paid.length]); throw new Error("listener broke"); };
+  const w = createWorker({ contract, registry: registryWith(0), onPayoutDone, now, log: (l) => lines.push(l) });
+  await w.tick();
+  assert.deepEqual(done, [[1n, 0]]); // the open outage is not reported
+  contract.decide();
+  await w.tick(); await w.tick();
+  assert.deepEqual(done, [[1n, 0], [2n, 2]]);
+  assert.equal(lines.filter((l) => l.includes("listener broke")).length, 2);
+  assert.ok(!lines.some((l) => l.includes("payment failed")));
+});
+
 test("closes an outage only after its voting time is over", async () => {
   const contract = fakeContract();
   contract.open(59);
