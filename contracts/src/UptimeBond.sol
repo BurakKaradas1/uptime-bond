@@ -20,8 +20,10 @@ contract UptimeBond is IUptimeBond {
     address public immutable server;
     /// @notice Fixed payout per customer for each "down" decision.
     uint256 public immutable payoutEach;
-    /// @notice Smallest stake a watcher must hold to vote.
-    uint256 public immutable minWatcherStake;
+    /// @notice Cut from a watcher's stake when it votes against the decision.
+    uint256 public immutable slashAmount;
+    /// @notice A watcher registers with enough stake for this many slashes.
+    uint256 public constant MIN_SLASHES = 5;
 
     uint256 public bond;
     uint256 public lockUntil;
@@ -33,11 +35,13 @@ contract UptimeBond is IUptimeBond {
     address[] private _customers;
     mapping(address => bool) public isCustomer;
 
+    address[] private _watchers;
     mapping(address => bool) public isWatcher;
     mapping(address => uint256) public watcherStake;
     mapping(address => bool) public watcherWithdrawn;
     /// @notice When a watcher may take its stake back: the company's lock at the watcher's first registration.
-    ///         Later extensions by the company do not move it.
+    ///         Later extensions by the company do not move it, on purpose: otherwise the company could hold
+    ///         a watcher's stake for ever. The cost is that watchers may leave before an extended lock ends.
     mapping(address => uint256) public watcherUnlockAt;
     mapping(address => bool) private _watcherJoined;
 
@@ -67,6 +71,7 @@ contract UptimeBond is IUptimeBond {
     error TransferFailed();
     error Reentrancy();
     error InvalidLock();
+    error BondNotLocked();
     error InvalidConfig();
 
     modifier onlyCompany() {
@@ -76,7 +81,8 @@ contract UptimeBond is IUptimeBond {
 
     modifier onlyActiveWatcher() {
         if (!isWatcher[msg.sender] || watcherWithdrawn[msg.sender]) revert NotWatcher();
-        if (watcherStake[msg.sender] < minWatcherStake) revert NotEnoughStake();
+        // A watcher must be able to pay for a wrong vote before it may vote.
+        if (watcherStake[msg.sender] < slashAmount) revert NotEnoughStake();
         _;
     }
 
@@ -87,17 +93,24 @@ contract UptimeBond is IUptimeBond {
         _locked = false;
     }
 
-    constructor(address server_, address[] memory watchers_, uint256 payoutEach_, uint256 minWatcherStake_) {
+    constructor(address server_, address[] memory watchers_, uint256 payoutEach_, uint256 slashAmount_) {
+        if (slashAmount_ == 0) revert InvalidConfig();
         if (server_ == address(0) || watchers_.length != WATCHER_COUNT) revert InvalidConfig();
         company = msg.sender;
         server = server_;
         payoutEach = payoutEach_;
-        minWatcherStake = minWatcherStake_;
+        slashAmount = slashAmount_;
         for (uint256 i = 0; i < watchers_.length; i++) {
             address w = watchers_[i];
             if (w == address(0) || isWatcher[w]) revert InvalidConfig();
             isWatcher[w] = true;
+            _watchers.push(w);
         }
+    }
+
+    /// @notice Stake a watcher needs to register.
+    function minWatcherStake() public view returns (uint256) {
+        return slashAmount * MIN_SLASHES;
     }
 
     // ---------------------------------------------------------------- Company
@@ -125,9 +138,11 @@ contract UptimeBond is IUptimeBond {
     function registerWatcher() external payable {
         if (!isWatcher[msg.sender] || watcherWithdrawn[msg.sender]) revert NotWatcher();
         uint256 stake = watcherStake[msg.sender] + msg.value;
-        if (stake < minWatcherStake) revert NotEnoughStake();
+        if (stake < minWatcherStake()) revert NotEnoughStake();
         watcherStake[msg.sender] = stake;
         if (!_watcherJoined[msg.sender]) {
+            // Without a running lock the exit date would already be over and the watcher could leave at any time.
+            if (lockUntil <= block.timestamp) revert BondNotLocked();
             _watcherJoined[msg.sender] = true;
             watcherUnlockAt[msg.sender] = lockUntil;
         }
@@ -158,8 +173,10 @@ contract UptimeBond is IUptimeBond {
 
         _recordVote(outageId, o, isDown);
         if (o.downVotes >= QUORUM) {
+            _slashDissenters(outageId, true); // first, so the cut money joins this payout
             _decideDown(outageId, o);
         } else if (o.upVotes >= QUORUM) {
+            _slashDissenters(outageId, false);
             o.status = Status.Rejected;
             emit OutageDecided(outageId, false, o.customerCount, 0);
         }
@@ -272,6 +289,21 @@ contract UptimeBond is IUptimeBond {
         if (isDown) o.downVotes++;
         else o.upVotes++;
         emit VoteCast(outageId, msg.sender, isDown);
+    }
+
+    /// @dev Watchers who voted against the decision lose `slashAmount` to the customer pool.
+    ///      Watchers who did not vote are not punished. Votes after the decision are rejected, so they cannot be slashed.
+    function _slashDissenters(uint256 outageId, bool decidedDown) private {
+        uint8 wrong = decidedDown ? 2 : 1;
+        for (uint256 i = 0; i < _watchers.length; i++) {
+            address w = _watchers[i];
+            if (voteOf[outageId][w] != wrong) continue;
+            // Voting required stake >= slashAmount, and nothing else cuts the stake while an outage is open.
+            uint256 cut = watcherStake[w] < slashAmount ? watcherStake[w] : slashAmount;
+            watcherStake[w] -= cut;
+            customerPool += cut;
+            emit WatcherSlashed(outageId, w, cut);
+        }
     }
 
     function _decideDown(uint256 outageId, Outage storage o) private {
