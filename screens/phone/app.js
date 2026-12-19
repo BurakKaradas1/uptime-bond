@@ -142,7 +142,24 @@ function celebrate() {
 // Orders go straight to the cafe system. When it is down the phone shows the real error.
 
 let menu = null;
+let menuFresh = false; // false while the menu on screen is the saved copy, not one just read
 let ordering = false;
+const MENU_KEY = "uptime-bond-menu"; // last menu read, so the button works when the page opens during an outage
+const validMenu = (items) => Array.isArray(items) && items.length > 0 && items.every((it) => it && typeof it.id === "string" && typeof it.name === "string");
+
+function showMenu(items) {
+  menu = items;
+  const select = $("item");
+  const chosen = select.value;
+  select.replaceChildren(...items.map((it) => {
+    const opt = document.createElement("option");
+    opt.value = it.id;
+    opt.textContent = it.price != null ? `${it.name} · ${it.price} ₺` : it.name;
+    return opt;
+  }));
+  if (items.some((it) => it.id === chosen)) select.value = chosen;
+}
+
 async function loadMenu() {
   try {
     const { orders } = await getConfig();
@@ -150,19 +167,19 @@ async function loadMenu() {
     const res = await fetch(`${orders}/menu`, { signal: AbortSignal.timeout?.(5000) });
     if (!res.ok) throw new Error(`status ${res.status}`);
     const items = await res.json();
-    if (!Array.isArray(items) || !items.length) throw new Error("empty menu");
-    menu = items;
-    const select = $("item");
-    select.replaceChildren(...items.map((it) => {
-      const opt = document.createElement("option");
-      opt.value = it.id;
-      opt.textContent = it.price != null ? `${it.name} · ${it.price} ₺` : it.name;
-      return opt;
-    }));
+    if (!validMenu(items)) throw new Error("bad menu");
+    showMenu(items);
+    menuFresh = true;
+    try { localStorage.setItem(MENU_KEY, JSON.stringify(items)); } catch { /* storage blocked */ }
     $("menu-note").textContent = "Menü örnektir, kahve teslim edilmez.";
   } catch {
-    menu = null;
-    $("menu-note").textContent = "Menü şu an yüklenemedi.";
+    menuFresh = false;
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(MENU_KEY)); } catch { /* none or blocked */ }
+    if (!menu && validMenu(saved)) showMenu(saved);
+    $("menu-note").textContent = menu
+      ? "Menü örnektir, kahve teslim edilmez. Sipariş sistemine şu an ulaşılamıyor."
+      : "Menü şu an yüklenemedi.";
   }
   renderOrderButton();
 }
@@ -231,7 +248,7 @@ async function main() {
   try { account = loadAccount(); } catch { /* storage blocked: handled when joining */ }
   if (!account) show("start");
   loadMenu();
-  setInterval(() => { if (!menu && !document.hidden) loadMenu(); }, 15_000);
+  setInterval(() => { if (!menuFresh && !document.hidden) loadMenu(); }, 15_000);
   pollState();
   for (;;) {
     try { account ??= loadAccount(); } catch { /* same as above */ }
