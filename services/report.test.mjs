@@ -217,7 +217,9 @@ test("payout end time comes from the chain: last payment, or the decision when n
   assert.equal(payoutDoneAtFrom([decided(2n, 1n), paid(OPENED + 5000), { type: "PaymentFailed", at: OPENED + 6000, args: {} }]), OPENED + 6000);
   assert.equal(payoutDoneAtFrom([decided(2n, 1n), paid(OPENED + 5000)]), null);
   assert.equal(payoutDoneAtFrom([decided(0n, 0n)]), OPENED + 3000);
-  assert.equal(payoutDoneAtFrom([decided(5n, 0n)]), OPENED + 3000);
+  // review 3: amount 0 still emits one Paid per customer, so the payout is not over at the decision
+  assert.equal(payoutDoneAtFrom([decided(2n, 0n)]), null);
+  assert.equal(payoutDoneAtFrom([decided(2n, 0n), paid(OPENED + 5000), paid(OPENED + 7000)]), OPENED + 7000);
   assert.equal(payoutDoneAtFrom([{ type: "OutageDecided", at: 1, args: { isDown: false } }]), null);
 });
 
@@ -620,4 +622,14 @@ test("review 3: a part 2 whose tries all failed is scheduled again by a later on
   assert.equal((await timers[1].fn()).hash, "0x2");
   await scheduler.onPayoutDone(8);
   assert.equal(timers.length, 2); // published: not scheduled again
+});
+
+test("review 3: the command line names cafes from the registrations file", async () => {
+  const { readNames } = await import("./report.mjs");
+  await withDir(async (dir) => {
+    const file = path.join(dir, "registrations.json");
+    await writeFile(file, JSON.stringify({ contract: "0x1", customers: [{ address: CUSTOMER, name: "Mavi Fincan 12", onchain: true }] }));
+    assert.deepEqual(await readNames(file), { [CUSTOMER]: "Mavi Fincan 12" });
+    assert.deepEqual(await readNames(path.join(dir, "missing.json")), {});
+  });
 });

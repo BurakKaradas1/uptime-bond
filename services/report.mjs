@@ -64,7 +64,9 @@ export function reportWindow(part, { openedAt, payoutDoneAt }) {
 export function payoutDoneAtFrom(chainEvents) {
   const decided = chainEvents.find((e) => e.type === "OutageDecided" && e.args?.isDown);
   if (!decided) return null;
-  const due = BigInt(decided.args.amountEach ?? 0n) === 0n ? 0 : Number(decided.args.customerCount ?? 0);
+  // payBatch emits one Paid per customer even when the amount is 0, so every customer is due an event;
+  // only an outage with nobody registered ends at the decision itself.
+  const due = Number(decided.args.customerCount ?? 0);
   const payments = chainEvents.filter((e) => e.type === "Paid" || e.type === "PaymentFailed");
   if (payments.length < due) return null;
   return due === 0 ? decided.at : Math.max(...payments.map((e) => e.at));
@@ -594,8 +596,18 @@ export async function readWatcherLogs(dir) {
   return batches;
 }
 
+/** Cafe names by address from the server's registrations file (services/registry.mjs); empty when it is missing. */
+export async function readNames(file) {
+  try {
+    const { customers = [] } = JSON.parse(await readFile(file, "utf8"));
+    return Object.fromEntries(customers.filter((c) => c?.address && c?.name).map((c) => [c.address.toLowerCase(), c.name]));
+  } catch {
+    return {};
+  }
+}
+
 // Command line, for rehearsals until the server schedules reports itself:
-//   BOND_ENV=rehearsal RPC_URL=... node services/report.mjs --outage 1 --part 1 [--logs data/watcher-logs]
+//   BOND_ENV=rehearsal RPC_URL=... node services/report.mjs --outage 1 --part 1 [--logs data/watcher-logs] [--names data/registrations.json]
 // Publishing on chain needs PRIVATE_KEY (the ReportLog publisher) and REPORT_LOG in the environment;
 // without them only a ".unpublished" file is written.
 async function main() {
@@ -610,6 +622,7 @@ async function main() {
       "paid-at": { type: "string" },
       logs: { type: "string", default: "data/watcher-logs" },
       out: { type: "string", default: "data/reports" },
+      names: { type: "string", default: process.env.DATA_FILE ?? "data/registrations.json" },
     },
   });
   const env = process.env.BOND_ENV;
@@ -639,6 +652,7 @@ async function main() {
     reportLog,
     dir: path.join(values.out, env),
     getWatcherLogs: () => readWatcherLogs(values.logs),
+    getNames: () => readNames(values.names),
   });
   const result = await publish({ outageId, part, payoutDoneAt });
   console.log(
