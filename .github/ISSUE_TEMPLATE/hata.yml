@@ -1,0 +1,19 @@
+name: Hata
+description: Bozuk çalışan bir şey
+labels: [hata]
+body:
+  - type: textarea
+    id: ne
+    attributes: { label: Ne oldu, description: "Ne bekliyordun, ne gördün?" }
+    validations: { required: true }
+  - type: textarea
+    id: adimlar
+    attributes: { label: Nasıl tekrar edilir, value: "1. " }
+    validations: { required: true }
+  - type: dropdown
+    id: etki
+    attributes: { label: Demoyu durdurur mu, options: [Evet, Hayır, Bilmiyorum] }
+    validations: { required: true }
+  - type: textarea
+    id: kayit
+    attributes: { label: Hata mesajı veya görüntü, description: "Gizli anahtar içermediğinden emin ol." }

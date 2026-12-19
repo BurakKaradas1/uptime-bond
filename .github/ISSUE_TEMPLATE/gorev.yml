@@ -1,0 +1,23 @@
+name: Görev
+description: Yapılacak bir iş
+labels: [görev]
+body:
+  - type: textarea
+    id: amac
+    attributes: { label: Amaç, description: "Bitince ne çalışacak? Bir iki cümle." }
+    validations: { required: true }
+  - type: textarea
+    id: yapilacaklar
+    attributes: { label: Yapılacaklar, value: "- [ ] " }
+    validations: { required: true }
+  - type: textarea
+    id: dosyalar
+    attributes: { label: Dokunulacak yerler, description: "Dosya veya klasörler. Başka yere dokunulmaz." }
+    validations: { required: true }
+  - type: textarea
+    id: bitti
+    attributes: { label: Ne zaman bitti sayılır, description: "Nasıl deneneceğini yaz." }
+    validations: { required: true }
+  - type: input
+    id: bagli
+    attributes: { label: Önce bitmesi gereken, placeholder: "Yoksa boş bırak. Örnek: #3" }

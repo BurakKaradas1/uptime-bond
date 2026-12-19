@@ -9,8 +9,13 @@ A company locks a bond. When its service goes down and independent watchers conf
 - [ ] Order service and watchers
 - [ ] Stage screen
 
+## Working together
+
+Team rules are in [CONTRIBUTING.md](CONTRIBUTING.md), the shared technical agreement is in [SPEC.md](SPEC.md) (Turkish).
+
 ## Folders
 
+- `contracts/` Solidity contract and its shared interface
 - `screens/phone/` phone page source, built into `docs/` for GitHub Pages
 - `services/` registration server
 - `docs/config.json` current server address, read by the phone page
