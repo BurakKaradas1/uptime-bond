@@ -40,13 +40,15 @@ export function createOrdersApp({ origins, menu = MENU, limit = 600, windowMs = 
   const byId = new Map();
 
   // The whole hall may share one public IP, so the limit is high. Kept in memory only.
+  // Browser calls (with Origin) and direct calls (watchers, no Origin) are counted apart,
+  // so a busy hall can never use up the watchers' share and cause a false "down" vote.
   const hits = new Map();
-  const tooMany = (ip) => {
+  const tooMany = (key) => {
     const now = Date.now();
     if (hits.size > 5000) hits.clear();
-    const entry = hits.get(ip);
+    const entry = hits.get(key);
     if (!entry || now - entry.since > windowMs) {
-      hits.set(ip, { since: now, n: 1 });
+      hits.set(key, { since: now, n: 1 });
       return false;
     }
     entry.n += 1;
@@ -75,7 +77,8 @@ export function createOrdersApp({ origins, menu = MENU, limit = 600, windowMs = 
       if (req.method === "GET" && url.pathname === "/orders/recent") return send(200, recent);
 
       if (req.method === "POST" && url.pathname === "/orders") {
-        if (tooMany(req.headers["cf-connecting-ip"] ?? req.socket.remoteAddress)) return send(429, { error: "rate" });
+        const ip = req.headers["cf-connecting-ip"] ?? req.socket.remoteAddress;
+        if (tooMany(`${origin ? "browser" : "direct"} ${ip}`)) return send(429, { error: "rate" });
         let body;
         try { body = await readJson(req); } catch (error) {
           return send(error.status ?? 400, { error: "body" }, { connection: "close" });
@@ -105,7 +108,17 @@ export function createOrdersApp({ origins, menu = MENU, limit = 600, windowMs = 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.ORDERS_PORT ?? 8788);
   const origins = (process.env.PHONE_ORIGINS ?? "https://burakkaradas1.github.io").split(",");
-  // Started by control.mjs: stop as soon as the control program is gone.
+  // Started by control.mjs: stop as soon as the control program is gone, and tell it when we really listen.
+  // Started by hand there is no process.send.
   process.on("disconnect", () => process.exit(0));
-  createOrdersApp({ origins }).listen(port, "127.0.0.1", () => console.log(`orders ready on ${port}, origins: ${origins}`));
+  const app = createOrdersApp({ origins });
+  app.on("error", (error) => {
+    console.error(`orders could not listen on ${port}: ${error.code ?? error.message}`);
+    if (process.send) process.send({ type: "error", code: error.code }, () => process.exit(1));
+    else process.exit(1);
+  });
+  app.listen(port, "127.0.0.1", () => {
+    console.log(`orders ready on ${port}, origins: ${origins}`);
+    process.send?.({ type: "ready", port });
+  });
 }

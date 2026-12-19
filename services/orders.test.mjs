@@ -94,6 +94,31 @@ test("stops by itself when the control program is gone", async () => {
   assert.equal(code, 0);
 });
 
+test("a busy hall cannot use up the watchers' share of the limit", async () => {
+  const url = await start({ limit: 3 });
+  const hall = await Promise.all(Array.from({ length: 6 }, () => order(url, valid(), { origin: ORIGIN })));
+  assert.deepEqual(hall.map((r) => r.status).sort(), [200, 200, 200, 429, 429, 429]);
+  // Same IP, no Origin: a watcher still gets through.
+  assert.equal((await order(url, valid())).status, 200);
+});
+
+test("tells the control program when it listens, or why it cannot", async () => {
+  const script = fileURLToPath(new URL("./orders.mjs", import.meta.url));
+  const run = (port) => spawn(process.execPath, [script], { env: { ...process.env, ORDERS_PORT: String(port) }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  const first = run(0);
+  const [ready] = await once(first, "message");
+  assert.equal(ready.type, "ready");
+
+  const busy = createOrdersApp({ origins: [] });
+  await new Promise((resolve) => busy.listen(0, "127.0.0.1", resolve));
+  const second = run(busy.address().port);
+  const [message] = await once(second, "message");
+  assert.deepEqual(message, { type: "error", code: "EADDRINUSE" });
+  await once(second, "exit");
+  busy.close();
+  first.kill();
+});
+
 test("limits repeated orders", async () => {
   const url = await start({ limit: 2 });
   await order(url, valid());
