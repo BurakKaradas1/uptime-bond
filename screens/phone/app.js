@@ -1,7 +1,7 @@
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { registrationMessage } from "./message.js";
 import { cafeLook, phoneMode, shortHash } from "./cafe.js";
-import { orderOutcome, outageToWitness, witnessKey, witnessMessage } from "./witness.js";
+import { orderOutcome, outageToWitness, witnessKey, witnessMessage, witnessOrderId } from "./witness.js";
 
 const KEY = "uptime-bond-key";
 const SEEN_PAYMENT = "uptime-bond-seen-payment"; // only remembers which payment was already celebrated
@@ -272,7 +272,10 @@ async function witness() {
     if (!orders) return;
     // One order per outage, whatever happens next: a lost answer never makes the phone order again.
     try { localStorage.setItem(WITNESS_DONE, key); } catch { return; /* cannot remember it: do not try */ }
-    const orderId = crypto.randomUUID();
+    // Not all phones at the same second: if the service is up after all, a burst of 150 orders must not
+    // slow the watchers' checks into a second wrong "down" vote.
+    await wait(Math.random() * 5000);
+    const orderId = witnessOrderId({ chainId: w.chainId, contract: w.contract, outageId, cafe: me.name });
     const ok = await witnessOrder(orders, orderId, menu[0].id);
     if (ok === null) return; // the order system answered with a refusal: it runs, there is nothing to witness
     const signature = await account.signMessage({ message: witnessMessage({ chainId: w.chainId, contract: w.contract, outageId, orderId, ok }) });

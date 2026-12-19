@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { verifyMessage } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { orderOutcome, outageToWitness, witnessKey, witnessMessage } from "../screens/phone/witness.js";
+import { orderOutcome, outageToWitness, witnessKey, witnessMessage, witnessOrderId } from "../screens/phone/witness.js";
 import { inSuffix, witnessText } from "../screens/stage/witness.js";
 import { buildEvidence, createWitness, hashEvidence, serializeEvidence } from "./witness.mjs";
 
@@ -16,12 +16,14 @@ const BOND = "0x00000000000000000000000000000000000b0bd0";
 const OTHER_BOND = "0x00000000000000000000000000000000000b0bd1";
 const silent = () => {};
 
+// Every test phone gets a cafe name, as the real registry gives one.
+const cafeOf = (address) => `Kafe ${address.slice(2, 8).toLowerCase()}`;
 function fakeRegistry(addresses) {
   const known = new Set(addresses.map((a) => a.toLowerCase()));
-  return { find: (a) => (known.has(a.toLowerCase()) ? { address: a.toLowerCase() } : undefined) };
+  return { find: (a) => (known.has(a.toLowerCase()) ? { address: a.toLowerCase(), name: cafeOf(a) } : undefined) };
 }
 async function phone(account, outageId, ok, { chainId = CHAIN, contract = BOND } = {}) {
-  const orderId = randomUUID();
+  const orderId = witnessOrderId({ chainId, contract, outageId, cafe: cafeOf(account.address) });
   const signature = await account.signMessage({ message: witnessMessage({ chainId, contract, outageId, orderId, ok }) });
   return { address: account.address, outageId, orderId, ok, signature };
 }
@@ -92,6 +94,10 @@ test("rejects bad input without throwing", async () => {
     assert.equal((await witness.accept({ ...good, [field]: value }, outage)).status, 400, field);
   }
   assert.equal((await witness.accept(null, outage)).status, 400);
+  // Any other order id: the stage would not know to leave that order out.
+  const other = { ...good, orderId: randomUUID() };
+  other.signature = await accounts[0].signMessage({ message: witnessMessage({ chainId: CHAIN, contract: BOND, outageId: 1, orderId: other.orderId, ok: false }) });
+  assert.equal((await witness.accept(other, outage)).status, 400);
   assert.equal((await witness.accept({ ...good, signature: "0x1234" }, outage)).status, 401);
 });
 
@@ -249,12 +255,56 @@ test("gives up quietly when the chain keeps failing", async () => {
   assert.equal(await witness.finalize(1), null);
 });
 
-test("phones' witness orders are known, so the stage can leave them out", async () => {
+test("phones' witness orders are known before their result arrives, so the stage can leave them out", async () => {
   const { witness, accounts, outage } = setup();
-  const body = await phone(accounts[0], 1, true);
-  await witness.accept(body, outage);
-  assert.equal(witness.isWitnessOrder(body.orderId), true);
-  assert.equal(witness.isWitnessOrder(randomUUID()), false);
+  const cafe = cafeOf(accounts[0].address);
+  const orderId = witnessOrderId({ chainId: CHAIN, contract: BOND, outageId: 1, cafe });
+  assert.equal(witness.isWitnessOrder({ orderId, cafe }), false); // no outage seen yet
+  witness.observe(outage);
+  // The phone's result never came (409, lost): the order is still recognized.
+  assert.equal(witness.isWitnessOrder({ orderId, cafe }), true);
+  assert.equal(witness.isWitnessOrder({ orderId: randomUUID(), cafe }), false);
+  assert.equal(witness.isWitnessOrder({ orderId, cafe: "Başka Kafe 9" }), false);
+  assert.equal(witness.isWitnessOrder({ orderId: witnessOrderId({ chainId: CHAIN, contract: OTHER_BOND, outageId: 1, cafe }), cafe }), false);
+  assert.equal(witness.isWitnessOrder(undefined), false);
+});
+
+test("a witness order id is a fixed, valid uuid-shaped id", () => {
+  const at = { chainId: CHAIN, contract: BOND, outageId: 3, cafe: "Mavi Fincan 12" };
+  const id = witnessOrderId(at);
+  assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(witnessOrderId({ ...at, contract: BOND.toUpperCase().replace("0X", "0x") }), id);
+  assert.notEqual(witnessOrderId({ ...at, outageId: 4 }), id);
+});
+
+test("when a whole round of tries fails, a later /state read tries again without a restart", async () => {
+  await withDir(async (dir, home) => {
+    let rpcUp = false;
+    let calls = 0;
+    const { witness, accounts, outage, advance } = setup({
+      dir,
+      retries: 2,
+      retryLaterMs: 60_000,
+      recordedHash: async () => null,
+      record: async () => { calls++; if (!rpcUp) throw new Error("429 Too Many Requests"); return "0xtx"; },
+    });
+    await witness.accept(await phone(accounts[0], 1, false), outage);
+    witness.observe(outage);
+    advance(120_000);
+    assert.equal(await witness.finalize(1), null);
+    assert.equal(calls, 2);
+    rpcUp = true;
+    witness.observe(outage); // too early: nothing yet
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2);
+    advance(60_000);
+    witness.observe(outage); // the /state read itself starts the new round
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 3);
+    const result = await witness.finalize(1); // the round already running
+    assert.equal(result.tx, "0xtx");
+    assert.deepEqual((await readdir(home)).sort(), ["outage-1.json", "results.jsonl"]);
+  });
 });
 
 test("the evidence file is the same bytes for the same results, in any order", async () => {

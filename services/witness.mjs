@@ -11,14 +11,14 @@
 //     dir: data("witness"), ...witnessLogRecorder({ publicClient, write, address: witnessLog, uptimeBond }) });
 //   POST /witness  → const { status, data } = await witness.accept(body, currentOutage); send(status, data)
 //   GET /state     → witness.observe(currentOutage); state.witness = witness.summary(currentOutage)
-//   stage feed     → leave out orders where witness.isWitnessOrder(orderId), like the watchers' test orders
+//   stage feed     → leave out orders where witness.isWitnessOrder({ orderId, cafe }), like the watchers' test orders
 // where currentOutage is { id, openedAt } (openedAt in ms) of the last outage, whatever its status, or null.
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isAddress, verifyMessage } from "viem";
-import { witnessMessage } from "../screens/phone/witness.js";
+import { witnessMessage, witnessOrderId } from "../screens/phone/witness.js";
 
 export const ACCEPT_MS = 120_000; // results are taken for 2 minutes after the outage opened
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -85,6 +85,7 @@ export function createWitness({
   acceptMs = ACCEPT_MS,
   retries = 3,
   retryMs = 10_000,
+  retryLaterMs = 60_000, // after a whole round of failed tries, the next /state read after this tries again
   now = Date.now,
   log = console.log,
   setTimer = (fn, ms) => setTimeout(fn, ms),
@@ -99,6 +100,8 @@ export function createWitness({
   const witnessOrders = new Set();
   const scheduled = new Set();
   const running = new Map();
+  const retryAt = new Map(); // outageId -> when a failed round may be tried again
+  const AGAIN = Symbol("again");
 
   const resultsOf = (id) => {
     if (!outages.has(id)) outages.set(id, new Map());
@@ -139,6 +142,8 @@ export function createWitness({
       const message = witnessMessage({ chainId, contract: bond, outageId, orderId, ok });
       const valid = await verifyMessage({ address, message, signature }).catch(() => false);
       if (!valid) return { status: 401, data: { error: "signature" } };
+      // The order must be the one the stage already leaves out for this phone.
+      if (orderId !== witnessOrderId({ chainId, contract: bond, outageId, cafe: customer.name })) return { status: 400, data: { error: "orderId" } };
       // The window may have closed while the signature was checked: then the evidence is already being written.
       if (late()) return { status: 409, data: { error: "outage" } };
       // One result per phone: the first one stays, a repeat (a retry after a lost answer) changes nothing.
@@ -172,19 +177,44 @@ export function createWitness({
     };
   }
 
-  /** Phones' own witness orders, kept off the stage feed like the watchers' test orders. */
-  const isWitnessOrder = (orderId) => witnessOrders.has(orderId);
+  /**
+   * Phones' own witness orders, kept off the stage feed like the watchers' test orders. The id is known before
+   * the phone's result arrives, so an order is recognized even if its result is late or never sent.
+   */
+  const isWitnessOrder = ({ orderId, cafe } = {}) => {
+    if (!enabled || typeof orderId !== "string") return false;
+    if (witnessOrders.has(orderId)) return true;
+    if (typeof cafe !== "string") return false;
+    for (const id of scheduled) if (witnessOrderId({ chainId, contract: bond, outageId: id, cafe }) === orderId) return true;
+    return false;
+  };
 
   /** The server calls this with the current outage; the evidence is published when the window closes. */
   function observe(outage) {
-    if (!enabled || !outage || scheduled.has(outage.id)) return;
-    scheduled.add(outage.id);
-    setTimer(() => finalize(outage.id), Math.max(0, outage.openedAt + acceptMs - now()));
+    if (!enabled || !outage) return;
+    if (!scheduled.has(outage.id)) {
+      scheduled.add(outage.id);
+      setTimer(() => finalize(outage.id), Math.max(0, outage.openedAt + acceptMs - now()));
+      return;
+    }
+    // A round that failed (RPC busy) is tried again on a later /state read, without a restart.
+    const at = retryAt.get(outage.id);
+    if (at != null && now() >= at && !running.has(outage.id)) {
+      retryAt.delete(outage.id);
+      finalize(outage.id);
+    }
   }
 
   /** Writes the evidence file and records it on chain. Never throws; tries again a few times. Runs once per outage. */
   function finalize(outageId) {
-    if (!running.has(outageId)) running.set(outageId, finalizeOnce(outageId));
+    if (!running.has(outageId)) {
+      running.set(outageId, finalizeOnce(outageId).then((result) => {
+        if (result !== AGAIN) return result;
+        running.delete(outageId);
+        retryAt.set(outageId, now() + retryLaterMs);
+        return null;
+      }));
+    }
     return running.get(outageId);
   }
   async function finalizeOnce(outageId) {
@@ -227,7 +257,8 @@ export function createWitness({
         if (attempt < retries) await sleep(retryMs);
       }
     }
-    return null;
+    log(`witness ${outageId}: will try again in ${Math.round(retryLaterMs / 1000)} s`);
+    return AGAIN;
   }
 
   return { enabled, accept, summary, observe, finalize, isWitnessOrder };
