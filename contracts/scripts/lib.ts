@@ -17,7 +17,8 @@ export async function connectedChainId() {
 }
 
 export type Env = "rehearsal" | "stage";
-export type Deployment = { chainId: number; uptimeBond: Address; block: number };
+/** witnessLog belongs to this uptimeBond only (#31): a new UptimeBond starts without one. */
+export type Deployment = { chainId: number; uptimeBond: Address; block: number; witnessLog?: Address };
 
 export function requireEnv(name: string): string {
   const value = process.env[name]?.trim();
