@@ -77,6 +77,12 @@ body {
 .watchers li[data-vote=up] .vote { color: var(--green-2); }
 .watchers li[data-vote=wait] .vote { color: var(--muted); }
 
+/* Hall witness (#11): evidence only, so it is quieter than the watchers' votes. */
+.witness { display: flex; flex-direction: column; gap: .3vh; padding: 1.2vh 1vw; border-radius: .8vw; background: #f1ece0; border-left: .5vw solid var(--red); }
+.witness[hidden] { display: none; }
+.witness strong { font-size: 1.7vw; }
+.witness span { color: var(--muted); font-size: .95vw; }
+
 .bar { height: 1.3vh; background: #ece4d2; border-radius: 1vh; overflow: hidden; margin-top: 1vh; }
 .bar div { height: 100%; width: 0; background: var(--green-2); transition: width .5s; }
 .times { display: grid; grid-template-columns: 1fr 1fr; gap: 1vw; }

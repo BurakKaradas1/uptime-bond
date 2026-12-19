@@ -1,6 +1,8 @@
 // Projector screen. Reads GET /state from the same server every 2 seconds (SPEC.md).
 // Missing values are shown as "veri yok", never filled with made-up numbers.
 // ?demo=<name> shows a sample state from samples.js for design checks.
+import { witnessText } from "./witness.js";
+
 const EXPLORER_TX = "https://testnet.monadvision.com/tx/";
 const POLL_MS = 2000;
 const STALE_MS = 6000;
@@ -96,6 +98,11 @@ function renderOutage(state) {
     li.querySelector(".vote").textContent = text;
     li.querySelector(".tx").textContent = short(vote?.tx);
   });
+
+  // Hall witness box: hidden when it is off, for another outage, or with fewer than 10 results.
+  const witness = o ? witnessText(state?.witness, o.id) : null;
+  $("witness").hidden = !witness;
+  $("witness-text").textContent = witness ?? "";
 
   const paying = o && (o.status === "down" || o.status === "recovered");
   const facts = paying ? payoutOf(o) : { noFunds: false, done: false };
