@@ -78,14 +78,17 @@ export function createSettler({ contract, onPayoutDone, now = Date.now, log = co
     return allDone;
   }
   settle.busy = () => busy;
+  /** Asks the chain whether an outage began since the last pass. */
+  settle.hasNew = async () => (await contract.nextOutageId()) > from;
   return settle;
 }
 
 /**
  * Sends waiting registrations in batches.
- * contract: { server(), account, customerCount(), capacity(), areCustomers(addresses, block?), registerBatch(addresses) }.
+ * contract: { server(), account, customerCount(), capacity(), areCustomers(addresses, block?), registerBatch(addresses, giveUp) }.
+ * giveUp(): optional, asked while waiting for the receipt. When it says true, the wait ends with block null.
  */
-export function createRegistrar({ contract, registry, log = console.log }) {
+export function createRegistrar({ contract, registry, giveUp, log = console.log }) {
   let allowed = null;
   let saidFull = false;
 
@@ -110,7 +113,12 @@ export function createRegistrar({ contract, registry, log = console.log }) {
       return;
     }
     const batch = missing.slice(0, Math.min(room, REGISTER_BATCH));
-    const { hash, block } = await contract.registerBatch(batch);
+    const { hash, block } = await contract.registerBatch(batch, giveUp);
+    if (block === null) {
+      // It may still be written. After the outage the chain is asked first, so nobody is lost or sent twice.
+      log(`an outage began, not waiting for ${batch.length} registrations: ${hash}`);
+      return;
+    }
     const added = await contract.areCustomers(batch, block);
     const written = batch.filter((_, i) => added[i]);
     registry.markOnchain(written);
@@ -121,11 +129,12 @@ export function createRegistrar({ contract, registry, log = console.log }) {
 /**
  * The server's loop. One step at a time; payments go first. A failed step is tried again on the next round.
  * While an outage is open or being paid, registrations wait: a payment would have to queue behind them,
- * and people who join now are not part of that outage anyway.
+ * and people who join now are not part of that outage anyway. One that is already on its way is not waited
+ * for any longer: if it is stuck, the payment takes its place.
  */
 export function createWorker({ contract, registry, onPayoutDone, now, log = console.log, intervalMs = 1000, busyIntervalMs = 500 }) {
   const settle = createSettler({ contract, onPayoutDone, now, log });
-  const register = createRegistrar({ contract, registry, log });
+  const register = createRegistrar({ contract, registry, giveUp: settle.hasNew, log });
   const steps = { payment: settle, registration: async () => { if (!settle.busy()) await register(); } };
   const lastError = {};
   let stopped = false;
@@ -180,7 +189,7 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
   if (chainId !== monadTestnet.id) throw new Error(`deployments.json has chain ${chainId}, expected ${monadTestnet.id}`);
   const account = privateKeyToAccount(privateKey);
   const transport = http(rpcUrl);
-  const publicClient = createPublicClient({ chain: monadTestnet, transport, pollingInterval: 500 });
+  const publicClient = createPublicClient({ chain: monadTestnet, transport });
   const walletClient = createWalletClient({ chain: monadTestnet, transport, account });
 
   const read = (functionName, args = [], blockNumber) => publicClient.readContract({ address, abi: ABI, functionName, args, blockNumber });
@@ -197,33 +206,60 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
     };
   }
 
+  const minedCount = () => publicClient.getTransactionCount({ address: account.address, blockTag: "latest" });
+  // A failed read must not lose a transaction that is already sent, so it only means "not yet".
+  const receiptOf = (hash) => publicClient.getTransactionReceipt({ hash }).catch(() => null);
+
+  // Returns null when giveUp() says that something more urgent is waiting.
+  async function waitMined({ hash, nonce, replacing, giveUp }) {
+    const until = Date.now() + receiptTimeoutMs;
+    for (;;) {
+      const receipt = await receiptOf(hash);
+      if (receipt) return receipt;
+      // The earlier transaction may win after all. Then this one is never mined: do not wait for it.
+      if (replacing && (await minedCount().catch(() => 0)) > nonce) {
+        const late = await receiptOf(hash);
+        if (late) return late;
+        nextNonce = nonce + 1;
+        throw new Error(`an earlier transaction was mined instead of ${hash}`);
+      }
+      if (giveUp && (await giveUp().catch(() => false))) return null;
+      if (Date.now() >= until) throw new Error(`Timed out while waiting for transaction ${hash}`);
+      await sleep(Math.min(500, receiptTimeoutMs));
+    }
+  }
+
   // A refusal is also how we learn about a stuck transaction from before a restart: raise the fee and try again.
   async function broadcast(request, nonce) {
+    let replacing = last?.nonce === nonce;
     for (let attempt = 1; ; attempt++) {
       const fees = await feesFor(nonce);
       try {
         // writeContract also checks that the RPC is on the right chain before it signs.
         const hash = await walletClient.writeContract({ ...request, nonce, ...fees });
         last = { nonce, ...fees };
-        return hash;
+        return { hash, nonce, replacing };
       } catch (error) {
         if (!isFeeRefusal(error)) throw error;
         last = { nonce, ...fees };
+        replacing = true;
         if (attempt >= REPLACE_TRIES) throw error;
       }
     }
   }
 
-  async function send(functionName, args) {
+  async function send(functionName, args, giveUp) {
     try {
       // The simulation costs no gas and gives the contract's own error name.
       await publicClient.simulateContract({ address, abi: ABI, functionName, args, account });
       const gas = await publicClient.estimateContractGas({ address, abi: ABI, functionName, args, account });
       // Count only mined transactions: if an earlier one is stuck, this one takes its place (with a higher
       // fee) instead of waiting behind it. Both are safe to lose or repeat, because the contract skips what is already done.
-      const nonce = Math.max(nextNonce, await publicClient.getTransactionCount({ address: account.address, blockTag: "latest" }));
-      const hash = await broadcast({ address, abi: ABI, functionName, args, gas: (gas * 12n) / 10n }, nonce);
-      const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: receiptTimeoutMs, checkReplacement: false });
+      const nonce = Math.max(nextNonce, await minedCount());
+      const sent = await broadcast({ address, abi: ABI, functionName, args, gas: (gas * 12n) / 10n }, nonce);
+      const { hash } = sent;
+      const receipt = await waitMined({ ...sent, giveUp });
+      if (!receipt) return { hash, block: null };
       nextNonce = nonce + 1;
       if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted`);
       return { hash, block: receipt.blockNumber };
@@ -233,8 +269,8 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
     }
   }
   let queue = Promise.resolve();
-  const write = (functionName, args) => {
-    const job = queue.then(() => send(functionName, args));
+  const write = (functionName, args, giveUp) => {
+    const job = queue.then(() => send(functionName, args, giveUp));
     queue = job.catch(() => {});
     return job;
   };
@@ -254,7 +290,7 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
     }),
     nextOutageId: () => read("nextOutageId"),
     getOutage: (id, blockNumber) => read("getOutage", [id], blockNumber),
-    registerBatch: (addresses) => write("registerBatch", [addresses]),
+    registerBatch: (addresses, giveUp) => write("registerBatch", [addresses], giveUp),
     payBatch: (id, max) => write("payBatch", [id, max]),
     closeExpired: (id) => write("closeExpired", [id]),
   };
