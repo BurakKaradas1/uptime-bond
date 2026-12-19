@@ -40,7 +40,8 @@ contract UptimeBond is IUptimeBond {
     mapping(address => uint256) public watcherStake;
     mapping(address => bool) public watcherWithdrawn;
     /// @notice When a watcher may take its stake back: the company's lock at the watcher's first registration.
-    ///         Later extensions by the company do not move it.
+    ///         Later extensions by the company do not move it, on purpose: otherwise the company could hold
+    ///         a watcher's stake for ever. The cost is that watchers may leave before an extended lock ends.
     mapping(address => uint256) public watcherUnlockAt;
     mapping(address => bool) private _watcherJoined;
 
@@ -70,6 +71,7 @@ contract UptimeBond is IUptimeBond {
     error TransferFailed();
     error Reentrancy();
     error InvalidLock();
+    error BondNotLocked();
     error InvalidConfig();
 
     modifier onlyCompany() {
@@ -139,6 +141,8 @@ contract UptimeBond is IUptimeBond {
         if (stake < minWatcherStake()) revert NotEnoughStake();
         watcherStake[msg.sender] = stake;
         if (!_watcherJoined[msg.sender]) {
+            // Without a running lock the exit date would already be over and the watcher could leave at any time.
+            if (lockUntil <= block.timestamp) revert BondNotLocked();
             _watcherJoined[msg.sender] = true;
             watcherUnlockAt[msg.sender] = lockUntil;
         }
