@@ -1,8 +1,9 @@
 // Outage report page: shows the report and checks that the file matches the fingerprint on chain.
-// Open with ?src=<report json url>, or ?env=rehearsal&outage=1&part=1 (file under config.reports).
+// Open with ?env=rehearsal&outage=1&part=1 (file under config.reports), or ?src=<report json url> on this site
+// or the reports site only: any other address, and anything but http(s), is refused.
 // No libraries: SHA-256 comes from the browser, the chain is read with one plain eth_call.
 
-const REPORT_HASH_SELECTOR = "0xe858b195"; // reportHash(uint256,uint8)
+const REPORT_HASH_SELECTOR = "0xbf2ebb17"; // reportHash(address,uint256,uint8)
 const EVENT_NAMES = {
   OutageOpened: "Kesinti açıldı",
   VoteCast: "Gözcü oyu",
@@ -55,21 +56,27 @@ async function sha256Hex(buffer) {
   return "0x" + [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function readOnchain(config, outageId, part) {
+async function readOnchain(config, report) {
   const word = (n) => BigInt(n).toString(16).padStart(64, "0");
-  const res = await fetch(config.rpc, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "eth_call",
-      params: [{ to: config.reportLog, data: REPORT_HASH_SELECTOR + word(outageId) + word(part) }, "latest"],
-    }),
+  const bond = report.uptimeBond.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "eth_call",
+    params: [{ to: config.reportLog, data: REPORT_HASH_SELECTOR + bond + word(report.outageId) + word(report.part) }, "latest"],
   });
-  const { result, error } = await res.json();
-  if (error || typeof result !== "string") throw new Error(error?.message ?? "rpc");
-  return result.toLowerCase();
+  // The public RPC often answers 429 in a crowded hall: try the next one in the list.
+  for (const rpc of [].concat(config.rpc)) {
+    try {
+      const res = await fetch(rpc, { method: "POST", headers: { "content-type": "application/json" }, body });
+      if (!res.ok) continue;
+      const { result, error } = await res.json();
+      if (!error && typeof result === "string" && /^0x[0-9a-fA-F]{64}$/.test(result)) return result.toLowerCase();
+    } catch {
+      // next RPC
+    }
+  }
+  throw new Error("rpc");
 }
 
 function detail(e) {
@@ -110,7 +117,9 @@ function render(report, config) {
   } else {
     row(wBody, ["kayıt yok", "", "", ""]);
   }
-  $("rejected").textContent = report.rejectedBatches ? `İmzası tutmayan ${report.rejectedBatches} kayıt dışarıda bırakıldı.` : "";
+  $("rejected").textContent = report.rejectedBatches
+    ? `Bozuk, imzası tutmayan veya gözcüye ait olmayan ${report.rejectedBatches} kayıt dışarıda bırakıldı.`
+    : "";
   $("watchers").hidden = false;
 
   const cBody = $("chain").querySelector("tbody");
@@ -131,11 +140,43 @@ function render(report, config) {
   }
 }
 
+/** The report address, or null. Only http(s) on this site or the configured reports site. */
+function reportUrl(params, config) {
+  const reportsBase = new URL(config.reports, location.href);
+  let raw = params.get("src");
+  if (raw === null) {
+    const env = params.get("env") ?? "stage";
+    const outage = params.get("outage");
+    const part = params.get("part");
+    if (!["rehearsal", "stage"].includes(env) || !/^[1-9][0-9]{0,8}$/.test(outage ?? "") || !/^[12]$/.test(part ?? "")) return null;
+    raw = `${env}/outage-${outage}-part-${part}.json`;
+    return new URL(raw, reportsBase);
+  }
+  let url;
+  try {
+    url = new URL(raw, location.href);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  if (url.origin !== location.origin && url.origin !== reportsBase.origin) return null;
+  return url;
+}
+
+/** The env a contract address belongs to, from config.bonds, or null when it is not one of ours. */
+function envOf(config, address) {
+  for (const [env, bond] of Object.entries(config.bonds ?? {})) {
+    if (bond && String(address).toLowerCase() === bond.toLowerCase()) return env;
+  }
+  return null;
+}
+
 async function main() {
   const params = new URLSearchParams(location.search);
   const config = await (await fetch(`config.json?t=${Date.now()}`, { cache: "no-store" })).json();
-  const src = params.get("src") ??
-    `${config.reports}${params.get("env") ?? "stage"}/outage-${params.get("outage")}-part-${params.get("part")}.json`;
+  const url = reportUrl(params, config);
+  if (!url) return verdict("bad", "Geçersiz rapor adresi", "Yalnız bu sitedeki raporlar açılabilir.");
+  const src = url.href;
   $("raw").href = src;
 
   let buffer;
@@ -157,10 +198,14 @@ async function main() {
     return verdict("bad", "Rapor okunamadı", "Dosya geçerli bir rapor değil.");
   }
 
+  if (!/^0x[0-9a-fA-F]{40}$/.test(report.uptimeBond ?? "")) return verdict("bad", "Rapor okunamadı", "Dosyada kontrat adresi yok.");
+  const env = envOf(config, report.uptimeBond);
+  if (!env) return verdict("bad", "Bilinmeyen kontrat", "Bu rapor bizim prova veya sahne kontratımıza ait değil.");
+  if (env !== report.env) return verdict("bad", "Değiştirilmiş", "Dosyadaki ortam, kontratın ortamıyla uyuşmuyor.");
   if (!config.reportLog) return verdict("wait", "Zincir adresi yok", "Parmak izi karşılaştırılamadı: ReportLog adresi ayarlanmamış.");
   let onchain;
   try {
-    onchain = await readOnchain(config, report.outageId, report.part);
+    onchain = await readOnchain(config, report);
   } catch {
     return verdict("wait", "Zincire ulaşılamadı", "Parmak izi şu an karşılaştırılamadı, sayfayı yenileyin.");
   }

@@ -1,6 +1,14 @@
 {
-  "rpc": "https://testnet-rpc.monad.xyz",
-  "reportLog": null,
+  "rpc": [
+    "https://testnet-rpc.monad.xyz",
+    "https://monad-testnet.drpc.org",
+    "https://rpc.ankr.com/monad_testnet"
+  ],
+  "reportLog": "0xf016a68371764A0E3d195a12A788f1497541Cd79",
+  "bonds": {
+    "rehearsal": "0x46F21C43C10f3fcA198CF9c7D80Ed73d26f58F62",
+    "stage": null
+  },
   "explorer": "https://testnet.monadvision.com",
   "reports": "/reports/"
 }

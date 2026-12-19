@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
   AFTER_MS,
+  LOG_CHUNK_BLOCKS,
   buildReport,
   createReportScheduler,
-  makeReportPublisher,
-  payoutDoneAtFrom,
   findGaps,
   hashReport,
+  makeReportPublisher,
+  payoutDoneAtFrom,
   publishReport,
   reportWindow,
   serializeReport,
@@ -21,6 +22,9 @@ import {
 const OPENED = 1_797_700_000_000;
 const PAID = OPENED + 20_000;
 const CUSTOMER = "0x00000000000000000000000000000000000a11ce";
+const BOND = "0x0000000000000000000000000000000000000b0d";
+const REPORT_LOG = "0x00000000000000000000000000000000000001a6";
+const ZERO = `0x${"0".repeat(64)}`;
 
 async function signedBatch(account, checks) {
   return { watcher: account.address, checks, signature: await account.signMessage({ message: watcherLogMessage(checks) }) };
@@ -50,7 +54,7 @@ async function sampleInput(extra = {}) {
     input: {
       env: "rehearsal",
       chainId: 10143,
-      uptimeBond: "0x0000000000000000000000000000000000000b0d",
+      uptimeBond: BOND,
       outageId: 1,
       part: 1,
       openedAt: OPENED,
@@ -63,6 +67,17 @@ async function sampleInput(extra = {}) {
     },
   };
 }
+
+async function withDir(fn) {
+  const dir = await mkdtemp(path.join(tmpdir(), "report-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- pure
 
 test("windows: part 1 from 5 minutes before opening to payout end, part 2 the next 5 minutes", () => {
   assert.deepEqual(reportWindow(1, { openedAt: OPENED, payoutDoneAt: PAID }), { from: OPENED - 300_000, to: PAID });
@@ -82,7 +97,7 @@ test("gaps: silences over 5 seconds, including the edges, are 'kayıt yok'", () 
 
 test("the report keeps signed watcher checks, counts failures and shows customers by cafe name", async () => {
   const { w1, input } = await sampleInput();
-  const report = await buildReport(input);
+  const report = await buildReport({ ...input, watcherAddresses: [w1.address] });
   assert.equal(report.watchers.length, 1);
   const w = report.watchers[0];
   assert.equal(w.watcher, w1.address);
@@ -90,8 +105,7 @@ test("the report keeps signed watcher checks, counts failures and shows customer
   assert.equal(w.failed, 22);
   assert.deepEqual(w.gaps, []);
   assert.equal(report.rejectedBatches, 0);
-  // Only part-1 events; RecoveryConfirmed falls after the window.
-  assert.deepEqual(report.chain.map((e) => e.type), ["OutageOpened", "Paid"]);
+  assert.deepEqual(report.chain.map((e) => e.type), ["OutageOpened", "Paid"]); // recovery falls after part 1
   assert.equal(report.chain[1].customer, "Mavi Fincan 12");
   assert.equal(report.company, null);
 });
@@ -110,8 +124,48 @@ test("a forged or unsigned batch is left out and counted", async () => {
   forged.watcher = w1.address; // claims to be w1
   const unsigned = { watcher: w1.address, checks: checks(OPENED, OPENED + 1000), signature: "0x" };
   const report = await buildReport({ ...input, watcherLogs: [...input.watcherLogs, forged, unsigned] });
-  assert.equal(report.rejectedBatches, 2);
+  assert.equal(report.rejected.badSignature, 2);
   assert.equal(report.watchers[0].batches.length, 1);
+});
+
+test("review: a validly signed batch from a wallet that is not a contract watcher is refused", async () => {
+  const { w1, input } = await sampleInput();
+  const stranger = privateKeyToAccount(generatePrivateKey());
+  const report = await buildReport({
+    ...input,
+    watcherLogs: [...input.watcherLogs, await signedBatch(stranger, checks(OPENED, OPENED + 3000))],
+    watcherAddresses: [w1.address],
+  });
+  assert.deepEqual(report.watchers.map((w) => w.watcher), [w1.address]);
+  assert.equal(report.rejected.notWatcher, 1);
+});
+
+test("review: a broken batch is counted and the report is still built", async () => {
+  const { w1, input } = await sampleInput();
+  const broken = [
+    { checks: [null] },
+    null,
+    "text",
+    { watcher: w1.address, signature: "0x", checks: [{ orderId: "x", at: "soon", ok: true }] },
+    { watcher: "not-an-address", signature: "0x", checks: checks(OPENED, OPENED + 1000) },
+  ];
+  const report = await buildReport({ ...input, watcherLogs: [...broken, ...input.watcherLogs] });
+  assert.equal(report.rejected.malformed, 5);
+  assert.equal(report.watchers[0].checks, 321);
+  const none = await buildReport({ ...input, watcherLogs: { not: "an array" } });
+  assert.equal(none.missingWatchers, "kayıt yok");
+});
+
+test("review: a resent batch counts each order once", async () => {
+  const { w1, input } = await sampleInput();
+  const part = checks(OPENED, OPENED + 3000, OPENED, OPENED + 3000);
+  const once = await signedBatch(w1, part);
+  // The watcher resends the same checks, possibly inside a bigger batch with a new signature.
+  const again = await signedBatch(w1, [...part, ...checks(OPENED + 4000, OPENED + 5000)]);
+  const report = await buildReport({ ...input, watcherLogs: [...input.watcherLogs, once, once, again] });
+  assert.equal(report.watchers[0].checks, 321); // every orderId was already in the first batch
+  assert.equal(report.watchers[0].failed, 22);
+  assert.equal(report.watchers[0].batches.length, 4); // all signed batches kept for re-checking
 });
 
 test("a watcher that went silent shows the gap", async () => {
@@ -144,22 +198,7 @@ test("same input gives the same bytes; one changed character changes the fingerp
   assert.equal(a, b);
   const hash = hashReport(a);
   assert.match(hash, /^0x[0-9a-f]{64}$/);
-  const tampered = a.replace("Mavi Fincan 12", "Mavi Fincan 13");
-  assert.notEqual(hashReport(tampered), hash);
-});
-
-test("publishReport writes the file whose hash it returns (no chain without a wallet)", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "report-"));
-  try {
-    const { input } = await sampleInput();
-    const report = await buildReport(input);
-    const result = await publishReport({ report, dir });
-    assert.equal(result.tx, null);
-    assert.equal(hashReport(await readFile(result.file)), result.hash);
-    assert.match(path.basename(result.file), /^outage-1-part-1\.json$/);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  assert.notEqual(hashReport(a.replace("Mavi Fincan 12", "Mavi Fincan 13")), hash);
 });
 
 test("part 1 says not recovered yet; part 2 says whether the service came back", async () => {
@@ -170,128 +209,273 @@ test("part 1 says not recovered yet; part 2 says whether the service came back",
   assert.equal((await buildReport({ ...input, part: 2, chainEvents: noRecovery })).recovered, false);
 });
 
+test("payout end time comes from the chain: last payment, or the decision when nobody is paid", () => {
+  const decided = (customerCount, amountEach) => ({ type: "OutageDecided", at: OPENED + 3000, args: { isDown: true, customerCount, amountEach } });
+  const paid = (at) => ({ type: "Paid", at, args: {} });
+  assert.equal(payoutDoneAtFrom([decided(2n, 1n), paid(OPENED + 5000), { type: "PaymentFailed", at: OPENED + 6000, args: {} }]), OPENED + 6000);
+  assert.equal(payoutDoneAtFrom([decided(2n, 1n), paid(OPENED + 5000)]), null);
+  assert.equal(payoutDoneAtFrom([decided(0n, 0n)]), OPENED + 3000);
+  assert.equal(payoutDoneAtFrom([decided(5n, 0n)]), OPENED + 3000);
+  assert.equal(payoutDoneAtFrom([{ type: "OutageDecided", at: 1, args: { isDown: false } }]), null);
+});
+
+// ------------------------------------------------------------------------------- chain and files
+
+/**
+ * A small fake chain. Block n has timestamp OPENED/1000 + (n - 1000) seconds. It records every getContractEvents
+ * range, refuses ranges over LOG_CHUNK_BLOCKS like Monad's public RPC, and runs a fake ReportLog.
+ */
+function fakeChain({ events = [], watchers = [], latest = 1300n, deployBlock = 1n, failPublish = 0 } = {}) {
+  const ts = (n) => BigInt(OPENED / 1000) + n - 1000n;
+  const hashes = new Map();
+  const chain = {
+    ranges: [],
+    published: [],
+    async getBlockNumber() {
+      return latest;
+    },
+    async getBlock({ blockNumber }) {
+      return { timestamp: ts(blockNumber) };
+    },
+    async getContractEvents({ args, fromBlock, toBlock }) {
+      if (toBlock - fromBlock + 1n > BigInt(LOG_CHUNK_BLOCKS)) throw new Error("block range too large");
+      chain.ranges.push([fromBlock, toBlock]);
+      return events
+        .filter((e) => e.args.outageId === args.outageId && e.blockNumber >= fromBlock && e.blockNumber <= toBlock)
+        .map((e, i) => ({ ...e, logIndex: i, transactionHash: `0x${e.blockNumber.toString(16)}` }));
+    },
+    async readContract({ functionName, args }) {
+      if (functionName === "getOutage") {
+        const open = events.find((e) => e.eventName === "OutageOpened" && e.args.outageId === args[0]);
+        return open ? { status: 1, openedAt: ts(open.blockNumber) } : { status: 0, openedAt: 0n };
+      }
+      if (functionName === "isWatcher") return watchers.map((w) => w.toLowerCase()).includes(args[0].toLowerCase());
+      if (functionName === "reportHash") return hashes.get(args.join(":")) ?? ZERO;
+      throw new Error(`unexpected read ${functionName}`);
+    },
+    async waitForTransactionReceipt() {
+      return { status: "success" };
+    },
+    deployBlock,
+  };
+  chain.wallet = {
+    async writeContract({ args }) {
+      if (failPublish > 0) {
+        failPublish -= 1;
+        throw new Error("429 Too Many Requests");
+      }
+      const [bond, id, part, hash] = args;
+      const key = [bond, id, part].join(":");
+      if (hashes.has(key)) throw new Error('The contract function "publish" reverted. Error: AlreadyPublished()');
+      hashes.set(key, hash);
+      chain.published.push(key);
+      return `0xtx${chain.published.length}`;
+    },
+  };
+  chain.setHash = (bond, id, part, hash) => hashes.set([bond, BigInt(id), part].join(":"), hash);
+  return chain;
+}
+
+function outageEvents(w) {
+  return [
+    { eventName: "OutageOpened", blockNumber: 1000n, args: { outageId: 1n, watcher: w, customerCount: 1n } },
+    { eventName: "OutageDecided", blockNumber: 1003n, args: { outageId: 1n, isDown: true, customerCount: 1n, amountEach: 5n } },
+    { eventName: "Paid", blockNumber: 1020n, args: { outageId: 1n, customer: CUSTOMER, amount: 5n } },
+  ];
+}
+
+const deployment = (chain) => ({ chainId: 10143, uptimeBond: BOND, block: Number(chain.deployBlock) });
+
+test("review: events are read in pieces the RPC accepts, starting near the opening, not at deployment", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const chain = fakeChain({ events: outageEvents(w1.address), watchers: [w1.address] });
+  await withDir(async (dir) => {
+    const publish = makeReportPublisher({ env: "stage", deployment: deployment(chain), publicClient: chain, dir, pauseMs: 0 });
+    const result = await publish({ outageId: 1, part: 1 });
+    assert.equal(result.payoutDoneAt, OPENED + 20_000); // block 1020 is 20 s after block 1000
+    assert.ok(chain.ranges.every(([a, b]) => b - a + 1n <= BigInt(LOG_CHUNK_BLOCKS)));
+    assert.ok(chain.ranges[0][0] >= 980n && chain.ranges[0][0] <= 1000n, `started at ${chain.ranges[0][0]}`);
+    assert.ok(chain.ranges.at(-1)[1] >= 1020n); // read past the last payment
+  });
+});
+
+test("reading stops at the end of the part's window instead of the latest block", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const chain = fakeChain({ events: outageEvents(w1.address), latest: 5000n }); // paid at block 1020
+  await withDir(async (dir) => {
+    const publish = makeReportPublisher({ env: "stage", deployment: deployment(chain), publicClient: chain, dir, pauseMs: 0 });
+    await publish({ outageId: 1, part: 1 });
+    assert.ok(chain.ranges.at(-1)[1] < 1200n, `part 1 read up to ${chain.ranges.at(-1)[1]}`);
+    chain.ranges.length = 0;
+    await publish({ outageId: 1, part: 2 });
+    const end = chain.ranges.at(-1)[1]; // five minutes after block 1020 is block 1320
+    assert.ok(end >= 1320n && end < 1500n, `part 2 read up to ${end}`);
+  });
+});
+
+test("review: the publisher keeps only batches from the contract's watchers", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const stranger = privateKeyToAccount(generatePrivateKey());
+  const chain = fakeChain({ events: outageEvents(w1.address), watchers: [w1.address] });
+  await withDir(async (dir) => {
+    const publish = makeReportPublisher({
+      env: "stage",
+      deployment: deployment(chain),
+      publicClient: chain,
+      dir,
+      pauseMs: 0,
+      getWatcherLogs: async () => [
+        await signedBatch(w1, checks(OPENED, OPENED + 2000)),
+        await signedBatch(stranger, checks(OPENED, OPENED + 2000)),
+      ],
+      getNames: async () => ({ [CUSTOMER]: "Mavi Fincan 12" }),
+    });
+    const result = await publish({ outageId: 1, part: 1 });
+    const report = JSON.parse(await readFile(result.file, "utf8"));
+    assert.deepEqual(report.watchers.map((w) => w.watcher), [w1.address]);
+    assert.equal(report.rejected.notWatcher, 1);
+    assert.equal(report.chain.find((e) => e.type === "Paid").customer, "Mavi Fincan 12");
+  });
+});
+
+test("publisher refuses an outage that never opened or whose payout is not finished", async () => {
+  const w = "0x0000000000000000000000000000000000000001";
+  const chain = fakeChain({
+    events: [
+      { eventName: "OutageOpened", blockNumber: 1000n, args: { outageId: 2n, watcher: w, customerCount: 1n } },
+      { eventName: "OutageDecided", blockNumber: 1001n, args: { outageId: 2n, isDown: true, customerCount: 1n, amountEach: 5n } },
+    ],
+  });
+  await withDir(async (dir) => {
+    const publish = makeReportPublisher({ env: "stage", deployment: deployment(chain), publicClient: chain, dir, pauseMs: 0 });
+    await assert.rejects(publish({ outageId: 3, part: 1 }), /not opened on chain/);
+    await assert.rejects(publish({ outageId: 2, part: 1 }), /no finished payout/);
+  });
+});
+
+test("review: publishing moves the file into place only after the chain took its hash", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const chain = fakeChain({ events: outageEvents(w1.address), watchers: [w1.address] });
+  await withDir(async (dir) => {
+    const publish = makeReportPublisher({
+      env: "stage",
+      deployment: deployment(chain),
+      publicClient: chain,
+      walletClient: chain.wallet,
+      reportLog: REPORT_LOG,
+      dir,
+      pauseMs: 0,
+    });
+    const first = await publish({ outageId: 1, part: 1 });
+    assert.equal(first.alreadyPublished, false);
+    const bytes = await readFile(first.file);
+    assert.equal(hashReport(bytes), first.hash);
+    assert.deepEqual(await readdir(dir), ["outage-1-part-1.json"]); // no temporary file left
+
+    // A rerun (server restart) leaves both the file and the chain as they are.
+    const second = await publish({ outageId: 1, part: 1 });
+    assert.equal(second.alreadyPublished, true);
+    assert.equal(second.hash, first.hash);
+    assert.deepEqual(await readFile(first.file), bytes);
+    assert.equal(chain.published.length, 1);
+  });
+});
+
+test("review: losing the race to an earlier run keeps that run's file", async () => {
+  const { input } = await sampleInput();
+  const report = await buildReport({ ...input, env: "stage" });
+  const chain = fakeChain();
+  await withDir(async (dir) => {
+    const file = path.join(dir, "outage-1-part-1.json");
+    await writeFile(file, "earlier run\n");
+    // The slot fills between our read and our write.
+    const read = chain.readContract;
+    let reads = 0;
+    chain.readContract = async (q) => {
+      if (q.functionName === "reportHash" && reads++ === 0) return ZERO;
+      return read(q);
+    };
+    chain.setHash(BOND, 1, 1, hashReport("earlier run\n"));
+    const result = await publishReport({ report, dir, walletClient: chain.wallet, publicClient: chain, reportLog: REPORT_LOG });
+    assert.equal(result.alreadyPublished, true);
+    assert.equal(await readFile(file, "utf8"), "earlier run\n");
+    assert.deepEqual(await readdir(dir), ["outage-1-part-1.json"]);
+  });
+});
+
+test("without a wallet only an '.unpublished' file is written, never the published name", async () => {
+  const { input } = await sampleInput();
+  const report = await buildReport(input);
+  await withDir(async (dir) => {
+    const result = await publishReport({ report, dir });
+    assert.equal(result.tx, null);
+    assert.equal(path.basename(result.file), "outage-1-part-1.unpublished.json");
+    assert.equal(hashReport(await readFile(result.file)), result.hash);
+  });
+});
+
+// ---------------------------------------------------------------------------------------- scheduler
+
 test("scheduler: part 1 at once, part 2 five minutes after the payout, each once", async () => {
   const calls = [];
   const timers = [];
   const scheduler = createReportScheduler({
     publish: async (job) => {
       calls.push(job);
-      return { hash: "0xabc", tx: null };
+      return { hash: "0xabc", tx: null, payoutDoneAt: PAID };
     },
     log: () => {},
     now: () => PAID + 10_000,
     setTimer: (fn, ms) => timers.push({ fn, ms }),
   });
-  await scheduler.onPayoutDone(1n, PAID);
-  await scheduler.onPayoutDone(1n, PAID); // seen again on the next poll
-  assert.deepEqual(calls, [{ outageId: 1, part: 1, payoutDoneAt: PAID }]);
+  await scheduler.onPayoutDone(1n);
+  await scheduler.onPayoutDone(1n); // seen again on the next poll
+  assert.deepEqual(calls, [{ outageId: 1, part: 1, payoutDoneAt: undefined }]);
   assert.equal(timers.length, 1);
   assert.equal(timers[0].ms, AFTER_MS - 10_000);
   await timers[0].fn();
   assert.deepEqual(calls.at(-1), { outageId: 1, part: 2, payoutDoneAt: PAID });
 });
 
-test("scheduler: a failing publish is logged, never thrown", async () => {
+test("review: a failed part is retried, and tried again later if every retry failed", async () => {
+  let failures = 2;
   const lines = [];
+  const waits = [];
   const scheduler = createReportScheduler({
     publish: async () => {
-      throw new Error("rpc down");
+      if (failures-- > 0) throw new Error("429 Too Many Requests");
+      return { hash: "0x1", tx: "0xt", payoutDoneAt: PAID };
     },
     log: (l) => lines.push(l),
     setTimer: () => {},
+    wait: async (ms) => waits.push(ms),
   });
-  assert.equal(await scheduler.onPayoutDone(2, PAID), null);
-  assert.match(lines[0], /report 2:1 not published: rpc down/);
-});
+  const result = await scheduler.onPayoutDone(5);
+  assert.equal(result.hash, "0x1");
+  assert.deepEqual(waits, [10_000, 10_000]);
+  assert.match(lines[0], /report 5:1 not published \(try 1\/3\): 429/);
 
-function fakeChain(events) {
-  return {
-    async getContractEvents({ args }) {
-      return events
-        .filter((e) => e.args.outageId === args.outageId)
-        .map((e, i) => ({ ...e, logIndex: i, transactionHash: `0x0${i}` }));
+  failures = 99;
+  const down = createReportScheduler({
+    publish: async () => {
+      if (failures-- > 96) throw new Error("rpc down");
+      return { hash: "0x2", tx: null, payoutDoneAt: PAID };
     },
-    async getBlock({ blockNumber }) {
-      return { timestamp: BigInt(OPENED / 1000) + blockNumber - 10n };
-    },
-  };
-}
-
-test("publisher: reads the chain and the server's stores when the part is due", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "report-"));
-  try {
-    const w1 = privateKeyToAccount(generatePrivateKey());
-    const publicClient = fakeChain([
-      { eventName: "OutageOpened", blockNumber: 10n, args: { outageId: 1n, watcher: w1.address, customerCount: 1n } },
-      { eventName: "Paid", blockNumber: 12n, args: { outageId: 1n, customer: CUSTOMER, amount: 1n } },
-      { eventName: "OutageOpened", blockNumber: 30n, args: { outageId: 2n, watcher: w1.address, customerCount: 0n } },
-    ]);
-    const publish = makeReportPublisher({
-      env: "rehearsal",
-      deployment: { chainId: 10143, uptimeBond: "0x0000000000000000000000000000000000000b0d", block: 1 },
-      publicClient,
-      dir,
-      getWatcherLogs: async () => [await signedBatch(w1, checks(OPENED - 1000, OPENED + 2000))],
-      getNames: async () => ({ [CUSTOMER]: "Mavi Fincan 12" }),
-      now: () => PAID + 1,
-    });
-    const result = await publish({ outageId: 1, part: 1, payoutDoneAt: PAID });
-    const report = JSON.parse(await readFile(result.file, "utf8"));
-    assert.equal(report.outageId, 1);
-    assert.equal(report.window.from, OPENED - 300_000);
-    assert.deepEqual(report.chain.map((e) => [e.type, e.customer]), [["OutageOpened", undefined], ["Paid", "Mavi Fincan 12"]]);
-    assert.equal(report.watchers[0].checks, 4);
-    await assert.rejects(publish({ outageId: 3, part: 1, payoutDoneAt: PAID }), /not opened on chain/);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("payout end time comes from the chain: last payment, or the decision when nobody is paid", () => {
-  const decided = (customerCount, amountEach) => ({ type: "OutageDecided", at: OPENED + 3000, args: { isDown: true, customerCount, amountEach } });
-  const paid = (at) => ({ type: "Paid", at, args: {} });
-  assert.equal(payoutDoneAtFrom([decided(2n, 1n), paid(OPENED + 5000), { type: "PaymentFailed", at: OPENED + 6000, args: {} }]), OPENED + 6000);
-  assert.equal(payoutDoneAtFrom([decided(2n, 1n), paid(OPENED + 5000)]), null); // one still due
-  assert.equal(payoutDoneAtFrom([decided(0n, 0n)]), OPENED + 3000); // nobody registered
-  assert.equal(payoutDoneAtFrom([decided(5n, 0n)]), OPENED + 3000); // no money
-  assert.equal(payoutDoneAtFrom([{ type: "OutageDecided", at: 1, args: { isDown: false } }]), null);
-});
-
-test("scheduler: given only the outage, part 2 follows the payout time the publisher read", async () => {
-  const timers = [];
-  const scheduler = createReportScheduler({
-    publish: async () => ({ hash: "0x1", tx: null, payoutDoneAt: PAID }),
     log: () => {},
-    now: () => PAID + 60_000,
-    setTimer: (fn, ms) => timers.push(ms),
+    setTimer: () => {},
+    wait: async () => {},
   });
-  await scheduler.onPayoutDone(4n);
-  assert.deepEqual(timers, [AFTER_MS - 60_000]);
+  assert.equal(await down.onPayoutDone(6), null); // three tries, all failed: logged, not thrown
+  assert.equal((await down.onPayoutDone(6)).hash, "0x2"); // the next call from the server tries again
 });
 
-test("publisher: works out the payout time itself and refuses an unfinished payout", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "report-"));
-  try {
-    const w = "0x0000000000000000000000000000000000000001";
-    const events = [
-      { eventName: "OutageOpened", blockNumber: 10n, args: { outageId: 1n, watcher: w, customerCount: 1n } },
-      { eventName: "OutageDecided", blockNumber: 11n, args: { outageId: 1n, isDown: true, customerCount: 1n, amountEach: 5n } },
-      { eventName: "Paid", blockNumber: 14n, args: { outageId: 1n, customer: CUSTOMER, amount: 5n } },
-      { eventName: "OutageOpened", blockNumber: 30n, args: { outageId: 2n, watcher: w, customerCount: 1n } },
-      { eventName: "OutageDecided", blockNumber: 31n, args: { outageId: 2n, isDown: true, customerCount: 1n, amountEach: 5n } },
-    ];
-    const publish = makeReportPublisher({
-      env: "stage",
-      deployment: { chainId: 10143, uptimeBond: "0x0000000000000000000000000000000000000b0d", block: 1 },
-      publicClient: fakeChain(events),
-      dir,
-    });
-    const result = await publish({ outageId: 1, part: 1 });
-    assert.equal(result.payoutDoneAt, OPENED + 4000); // block 14 is 4 s after block 10
-    const report = JSON.parse(await readFile(result.file, "utf8"));
-    assert.equal(report.window.to, OPENED + 4000);
-    await assert.rejects(publish({ outageId: 2, part: 1 }), /no finished payout/);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test("scheduler: an already published part is not sent again", async () => {
+  const lines = [];
+  const scheduler = createReportScheduler({
+    publish: async () => ({ hash: "0x9", tx: null, alreadyPublished: true, payoutDoneAt: PAID }),
+    log: (l) => lines.push(l),
+    setTimer: () => {},
+  });
+  await scheduler.onPayoutDone(7);
+  assert.match(lines[0], /already on chain/);
 });
