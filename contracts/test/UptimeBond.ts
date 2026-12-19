@@ -4,7 +4,8 @@ import hre from "hardhat";
 import { getAddress, parseEther, zeroAddress, type Address } from "viem";
 
 const PAYOUT = parseEther("0.01");
-const MIN_STAKE = parseEther("0.5");
+const SLASH = parseEther("0.1");
+const MIN_STAKE = SLASH * 5n;
 const DAY = 24n * 60n * 60n;
 
 enum Status {
@@ -29,7 +30,7 @@ async function deployFixture() {
     server.account.address,
     [w1.account.address, w2.account.address, w3.account.address],
     PAYOUT,
-    MIN_STAKE,
+    SLASH,
   ]);
   const as = async (wallet: typeof company) =>
     hre.viem.getContractAt("UptimeBond", bond.address, { client: { wallet } });
@@ -141,7 +142,7 @@ describe("UptimeBond", () => {
         server.account.address,
         [w1.account.address, w2.account.address, w3.account.address],
         PAYOUT,
-        MIN_STAKE,
+        SLASH,
       ]);
       const asW1 = await hre.viem.getContractAt("UptimeBond", bond.address, { client: { wallet: w1 } });
       await expect(asW1.write.registerWatcher({ value: MIN_STAKE - 1n })).to.be.rejectedWith("NotEnoughStake");
@@ -370,6 +371,109 @@ describe("UptimeBond", () => {
       await asW1.write.withdrawWatcherBond();
       await expect(asW1.write.vote([1n, true])).to.be.rejectedWith("NotWatcher");
       await expect(asW1.write.registerWatcher({ value: MIN_STAKE })).to.be.rejectedWith("NotWatcher");
+    });
+  });
+
+  describe("slashing", () => {
+    it("rejects a bad setup", async () => {
+      const [, server, w1] = await hre.viem.getWalletClients();
+      await expect(
+        hre.viem.deployContract("UptimeBond", [server.account.address, [w1.account.address], PAYOUT, 0n]),
+      ).to.be.rejectedWith("InvalidConfig");
+      await expect(
+        hre.viem.deployContract("UptimeBond", [
+          server.account.address,
+          [w1.account.address, w1.account.address],
+          PAYOUT,
+          SLASH,
+        ]),
+      ).to.be.rejectedWith("InvalidConfig");
+    });
+
+    it("a watcher registers with enough stake for five slashes", async () => {
+      const { bond } = await loadFixture(deployFixture);
+      expect(await bond.read.minWatcherStake()).to.equal(SLASH * 5n);
+    });
+
+    it("cuts the watcher who said 'up' when the decision is 'down'; the cut pays customers first", async () => {
+      const { bond, w3, asW1, asW2, asW3 } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await asW3.write.vote([1n, false]); // the faulty watcher
+      await asW2.write.vote([1n, true]);
+
+      expect(await bond.read.watcherStake([w3.account.address])).to.equal(MIN_STAKE - SLASH);
+      const [slashed] = await bond.getEvents.WatcherSlashed();
+      expect(slashed.args.watcher).to.equal(getAddress(w3.account.address));
+      expect(slashed.args.amount).to.equal(SLASH);
+      // 3 × PAYOUT came out of the pool, the company bond was not touched.
+      expect(await bond.read.customerPool()).to.equal(SLASH - PAYOUT * 3n);
+      expect(await bond.read.bond()).to.equal(parseEther("5"));
+      expect(await bond.read.reserved()).to.equal(PAYOUT * 3n);
+    });
+
+    it("cuts the watcher who said 'down' when the decision is 'up'", async () => {
+      const { bond, w1, w2, w3, asW1, asW2, asW3 } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await asW2.write.vote([1n, false]);
+      await asW3.write.vote([1n, false]);
+      expect(await bond.read.watcherStake([w1.account.address])).to.equal(MIN_STAKE - SLASH);
+      expect(await bond.read.watcherStake([w2.account.address])).to.equal(MIN_STAKE);
+      expect(await bond.read.watcherStake([w3.account.address])).to.equal(MIN_STAKE);
+      expect(await bond.read.customerPool()).to.equal(SLASH);
+    });
+
+    it("does not cut watchers who did not vote, nor anyone when the outage expires", async () => {
+      const { bond, w1, w2, w3, asW1, asW2, asStranger } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await asW2.write.vote([1n, true]);
+      expect(await bond.read.watcherStake([w3.account.address])).to.equal(MIN_STAKE);
+
+      await asW1.write.confirmRecovery([1n]);
+      await asW2.write.confirmRecovery([1n]);
+      await asW1.write.vote([2n, true]);
+      await time.increase(60);
+      await asStranger.write.closeExpired([2n]);
+      for (const w of [w1, w2, w3]) {
+        expect(await bond.read.watcherStake([w.account.address])).to.equal(MIN_STAKE);
+      }
+      expect(await bond.read.customerPool()).to.equal(0n);
+    });
+
+    it("rejects a vote after the decision without cutting it", async () => {
+      const { bond, w3, asW3 } = await loadFixture(downFixture);
+      await expect(asW3.write.vote([1n, false])).to.be.rejectedWith("VotingClosed");
+      expect(await bond.read.watcherStake([w3.account.address])).to.equal(MIN_STAKE);
+    });
+
+    it("a watcher without enough stake for one more cut cannot vote", async () => {
+      const { bond, w3, asW1, asW2, asW3 } = await loadFixture(readyFixture);
+      for (let id = 1n; id <= 5n; id++) {
+        await asW1.write.vote([id, true]);
+        await asW3.write.vote([id, false]);
+        await asW2.write.vote([id, true]);
+        await asW1.write.confirmRecovery([id]);
+        await asW2.write.confirmRecovery([id]);
+      }
+      expect(await bond.read.watcherStake([w3.account.address])).to.equal(0n);
+      await asW1.write.vote([6n, true]);
+      await expect(asW3.write.vote([6n, false])).to.be.rejectedWith("NotEnoughStake");
+      await expect(asW3.write.confirmRecovery([5n])).to.be.rejectedWith("NotEnoughStake");
+      // Topping up the stake lets it vote again.
+      await asW3.write.registerWatcher({ value: MIN_STAKE });
+      await asW3.write.vote([6n, true]);
+    });
+
+    it("the company cannot withdraw the customer pool", async () => {
+      const { bond, publicClient, asW1, asW2, asW3, lock } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await asW2.write.vote([1n, false]);
+      await asW3.write.vote([1n, false]); // w1 cut, nothing to pay
+      await time.increaseTo(lock);
+      await bond.write.withdrawBond();
+      expect(await bond.read.bond()).to.equal(0n);
+      expect(await bond.read.customerPool()).to.equal(SLASH);
+      const held = await publicClient.getBalance({ address: bond.address });
+      expect(held >= SLASH).to.equal(true);
     });
   });
 
