@@ -4,5 +4,11 @@
     "uptimeBond": "0x96AE312b046A605873a88c2e0eA1A3aEC8f38B25",
     "block": 89503860,
     "witnessLog": "0xE082569AEc734647e30be58eef87951f44Bbf9bF"
+  },
+  "stage": {
+    "chainId": 10143,
+    "uptimeBond": "0x26C464ddb1E4651F8b124dE4Fb17746590690fe5",
+    "block": 89514443,
+    "witnessLog": "0x34e3edCC2cb438c6b9a852988C5F07575f66770B"
   }
 }
