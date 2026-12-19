@@ -12,7 +12,8 @@
 //   POST /witness  → const { status, data } = await witness.accept(body, currentOutage); send(status, data)
 //   GET /state     → witness.observe(currentOutage); state.witness = witness.summary(currentOutage)
 //   stage feed     → leave out orders where witness.isWitnessOrder({ orderId, cafe }), like the watchers' test orders
-// where currentOutage is { id, openedAt } (openedAt in ms) of the last outage, whatever its status, or null.
+// where currentOutage is { id, openedAt } of the last outage, whatever its status, or null. openedAt may be in ms
+// or in seconds as the contract keeps it (IUptimeBond.Outage.openedAt); both are read the same way.
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
@@ -24,6 +25,14 @@ export const ACCEPT_MS = 120_000; // results are taken for 2 minutes after the o
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ZERO_HASH = `0x${"0".repeat(64)}`;
+
+// When the outage opened, in ms. The contract keeps seconds: any value below 1e12 (ms in 2001, seconds in the
+// year 33658) is taken as seconds. Null when it is missing or not a time at all.
+export function openedAtMs(outage) {
+  const t = Number(outage?.openedAt);
+  if (!Number.isFinite(t) || t <= 0) return null;
+  return t < 1e12 ? t * 1000 : t;
+}
 
 export const WITNESS_LOG_ABI = [
   {
@@ -122,7 +131,10 @@ export function createWitness({
     }
   }
 
-  const windowOpen = (outage) => Boolean(outage) && now() - outage.openedAt <= acceptMs;
+  const windowOpen = (outage) => {
+    const at = openedAtMs(outage);
+    return at != null && now() - at <= acceptMs;
+  };
 
   /** Checks one phone's signed result. Returns { status, data } for the HTTP answer. */
   async function accept(body, outage) {
@@ -191,18 +203,21 @@ export function createWitness({
 
   /** The server calls this with the current outage; the evidence is published when the window closes. */
   function observe(outage) {
-    if (!enabled || !outage) return;
-    if (!scheduled.has(outage.id)) {
-      scheduled.add(outage.id);
-      setTimer(() => finalize(outage.id), Math.max(0, outage.openedAt + acceptMs - now()));
-      return;
+    if (!enabled) return;
+    // A round that failed (RPC busy) is tried again on a later /state read, without a restart. Every outage
+    // waiting for one, not only the current one: a new outage may have opened since.
+    for (const [id, at] of retryAt) {
+      if (now() >= at && !running.has(id)) {
+        retryAt.delete(id);
+        finalize(id);
+      }
     }
-    // A round that failed (RPC busy) is tried again on a later /state read, without a restart.
-    const at = retryAt.get(outage.id);
-    if (at != null && now() >= at && !running.has(outage.id)) {
-      retryAt.delete(outage.id);
-      finalize(outage.id);
-    }
+    if (!outage || scheduled.has(outage.id)) return;
+    scheduled.add(outage.id);
+    const opened = openedAtMs(outage);
+    // Logged once: without an opening time the window never opens, so there is nothing to record.
+    if (opened == null) return log(`witness ${outage.id}: no opening time, nothing will be recorded`);
+    setTimer(() => finalize(outage.id), Math.max(0, opened + acceptMs - now()));
   }
 
   /** Writes the evidence file and records it on chain. Never throws; tries again a few times. Runs once per outage. */

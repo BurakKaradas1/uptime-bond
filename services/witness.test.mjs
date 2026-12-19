@@ -8,7 +8,7 @@ import { verifyMessage } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { orderOutcome, outageToWitness, witnessKey, witnessMessage, witnessOrderId } from "../screens/phone/witness.js";
 import { inSuffix, witnessText } from "../screens/stage/witness.js";
-import { buildEvidence, createWitness, hashEvidence, serializeEvidence } from "./witness.mjs";
+import { buildEvidence, createWitness, hashEvidence, openedAtMs, serializeEvidence } from "./witness.mjs";
 
 const T0 = 1_797_700_000_000;
 const CHAIN = 10143;
@@ -305,6 +305,41 @@ test("when a whole round of tries fails, a later /state read tries again without
     assert.equal(result.tx, "0xtx");
     assert.deepEqual((await readdir(home)).sort(), ["outage-1.json", "results.jsonl"]);
   });
+});
+
+test("openedAt in seconds, as the contract keeps it, opens the same window", async () => {
+  const seconds = { id: 1, openedAt: BigInt(T0 / 1000) };
+  const { witness, accounts, timers, advance } = setup();
+  assert.equal(openedAtMs(seconds), T0);
+  assert.equal(openedAtMs({ id: 1, openedAt: T0 }), T0);
+  assert.equal(openedAtMs({ id: 1 }), null);
+  assert.equal(witness.summary(seconds).open, true);
+  assert.equal((await witness.accept(await phone(accounts[0], 1, false), seconds)).status, 200);
+  witness.observe(seconds);
+  assert.equal(timers[0].ms, 120_000);
+  advance(120_001);
+  assert.equal(witness.summary(seconds).open, false);
+});
+
+test("a failed round is tried again even after a new outage has opened", async () => {
+  let rpcUp = false;
+  const recorded = [];
+  const { witness, accounts, outage, advance, clock } = setup({
+    retries: 1,
+    retryLaterMs: 60_000,
+    recordedHash: async () => null,
+    record: async (id) => { if (!rpcUp) throw new Error("429 Too Many Requests"); recorded.push(id); return "0xtx"; },
+  });
+  await witness.accept(await phone(accounts[0], 1, false), outage);
+  witness.observe(outage);
+  advance(120_000);
+  assert.equal(await witness.finalize(1), null);
+  rpcUp = true;
+  advance(60_000);
+  witness.observe({ id: 2, openedAt: clock.t }); // the server now passes only outage 2
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(recorded, [1]); // started by observe, not by the finalize call below
+  assert.equal((await witness.finalize(1)).tx, "0xtx"); // the round already running
 });
 
 test("the evidence file is the same bytes for the same results, in any order", async () => {
