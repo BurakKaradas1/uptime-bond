@@ -13,7 +13,7 @@ Work in progress. This README describes the planned demo; parts of it are not in
 | Part | State |
 |---|---|
 | Contract: bond, registration, votes, payouts, penalty | Done and tested (#1, #6). Not deployed to testnet yet (#5) |
-| Phone page | Done (#9) |
+| Phone page | Code done (#9). Ordering does not work on the live page yet: `docs/config.json` has no `orders` address |
 | Projector screen | Done (#8). Checked with sample data only |
 | Order system and remote control | Done (#2) |
 | Watcher program | In progress (#3) |
@@ -21,7 +21,7 @@ Work in progress. This README describes the planned demo; parts of it are not in
 | Server: live state (`GET /state`) and serving the projector at `/stage/` | In progress (#7) |
 | Outage report, hall witness | In progress (#10, #11) |
 
-Until #3, #4, #5 and #7 are merged, no vote, decision or payment has happened on testnet, and the projector cannot show live data.
+Until #3, #4, #5 and #7 are merged, no vote, decision or payment has happened on testnet, and the projector cannot show live data. Until the order system's address is added to `docs/config.json`, the phone page shows "Menü şu an yüklenemedi" and no order can be placed from a phone.
 
 ## Demo
 
@@ -59,7 +59,7 @@ This is the plan for the demo. The rows marked real become real once the parts i
 
 If a value that should be real does not arrive, the screens show "veri yok" instead of a made-up number.
 
-Rehearsal and stage registrations are not separated in code yet: the server always uses `data/registrations.json` unless `DATA_FILE` is set. For the stage, the server must run with its own `DATA_FILE`, so that phones registered in rehearsals do not count as audience members or use up the 150 places.
+Rehearsal and stage registrations are not separated in code yet: the server always uses `data/registrations.json` unless `DATA_FILE` is set. A separate `DATA_FILE` for the stage is not enough on its own: a rehearsal phone keeps its wallet key in the browser, and when the server does not know it, the phone page registers again by itself, without a button press. Each such phone takes one of the 150 places. Before the stage, every rehearsal phone must close the page and clear the site's data.
 
 ## Known limits
 
@@ -77,7 +77,7 @@ Rehearsal and stage registrations are not separated in code yet: the server alwa
 - `services/` registration server, order system (`orders.mjs`) and its remote control (`control.mjs`)
 - `screens/phone/` phone page source, built into `docs/` for GitHub Pages
 - `screens/stage/` projector screen. It will be served by the registration server at `/stage/` once #7 is merged; today `npm run server` returns 404 there
-- `docs/config.json` current server addresses, read by the phone page
+- `docs/config.json` server addresses read by the phone page. Today it has only the registration server (`api`); the order system's address (`orders`) is not there yet
 
 ## Run
 
