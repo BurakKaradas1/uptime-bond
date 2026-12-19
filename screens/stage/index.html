@@ -5,71 +5,64 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Kesinti Kefili · Perde</title>
+<!-- Geist for the projector. Without internet the system font is used instead. -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
 <link rel="stylesheet" href="stage.css">
 </head>
-<body data-phase="loading">
+<body data-phase="loading" data-outage="yes">
 <header class="top">
-  <div class="brand">Kesinti Kefili <span id="env" class="env" hidden>PROVA</span></div>
+  <div class="brand"><span class="logo" aria-hidden="true"></span>Kesinti Kefili <span id="env" class="env" hidden>PROVA</span></div>
   <div class="service" id="service"><span class="dot"></span><span id="service-text">veri yok</span></div>
 </header>
 
-<section class="headline">
-  <h1 id="headline">Bağlanıyor</h1>
-  <p id="subline"></p>
-</section>
-
-<main class="grid">
-  <section class="panel">
-    <h2>Güvence</h2>
-    <div class="stat">
-      <span class="label">Kilitli teminat</span>
-      <strong id="bond">veri yok</strong>
-      <span class="hint" id="lock"></span>
+<main class="body">
+  <section class="left">
+    <div class="headline">
+      <h1 id="headline">Bağlanıyor</h1>
+      <p id="subline"></p>
     </div>
-    <div class="stat">
-      <span class="label">Güvencedeki kafe</span>
-      <strong id="insured">veri yok</strong>
-      <span class="hint" id="registered"></span>
-    </div>
-    <div class="join">
-      <img src="qr.svg" alt="Kayıt sayfasının QR kodu" width="200" height="200">
-      <div><strong>Kafeni aç</strong><span>burakkaradas1.github.io<br>/uptime-bond</span></div>
+    <ul class="feed" id="feed" aria-label="Canlı akış"><li class="empty">veri yok</li></ul>
+    <div class="metrics">
+      <div class="metric guarantee"><span class="label">Kilitli teminat</span><strong id="bond">veri yok</strong><span class="note" id="lock"></span></div>
+      <div class="metric guarantee"><span class="label">Güvencedeki kafe</span><strong id="insured">veri yok</strong><span class="note" id="registered"></span></div>
+      <div class="metric times"><span class="label">Tespit ve oylama</span><strong id="detect">—</strong><span class="note">düğmeden karara</span></div>
+      <div class="metric times"><span class="label">Zincirde ödeme</span><strong id="payout">—</strong><span class="note">karardan son ödemeye</span></div>
     </div>
   </section>
 
-  <section class="panel center">
-    <h2>Gözcüler <span class="hint" id="outage-id"></span></h2>
-    <ol class="watchers" id="watchers">
-      <li data-vote="none"><span class="who">Gözcü 1</span><span class="vote">veri yok</span><span class="tx"></span></li>
-      <li data-vote="none"><span class="who">Gözcü 2</span><span class="vote">veri yok</span><span class="tx"></span></li>
-      <li data-vote="none"><span class="who">Gözcü 3</span><span class="vote">veri yok</span><span class="tx"></span></li>
-    </ol>
-    <p class="witness" id="witness" hidden><strong id="witness-text"></strong><span>Salon tanığı · yalnız kanıt, karara ve ödemeye etkisi yok</span></p>
-    <div class="bigjoin">
-      <img src="qr.svg" alt="Kayıt sayfasının QR kodu" width="400" height="400">
-      <div><strong>Telefonunla okut, kafeni aç</strong><span>burakkaradas1.github.io/uptime-bond</span></div>
+  <section class="panel">
+    <div class="view join-view">
+      <img src="qr.svg" alt="Kayıt sayfasının QR kodu" width="380" height="380">
+      <p class="address">burakkaradas1.github.io/uptime-bond</p>
     </div>
-    <div class="payout">
+
+    <div class="view watchers-view">
+      <div class="panel-head"><h2>Gözcüler</h2><span class="note" id="outage-id"></span></div>
+      <ol class="watchers" id="watchers">
+        <li data-vote="none"><span class="dot"></span><span class="who">Gözcü 1</span><span class="vote">veri yok</span></li>
+        <li data-vote="none"><span class="dot"></span><span class="who">Gözcü 2</span><span class="vote">veri yok</span></li>
+        <li data-vote="none"><span class="dot"></span><span class="who">Gözcü 3</span><span class="vote">veri yok</span></li>
+      </ol>
+      <p class="witness" id="witness" hidden><strong id="witness-text"></strong><span>Salon tanığı · yalnız kanıt, karara ve ödemeye etkisi yok</span></p>
+      <div class="bar votes"><div id="votebar"></div></div>
+    </div>
+
+    <div class="view payout-view">
       <span class="label">Ödendi</span>
-      <strong id="paid">—</strong>
-      <span class="hint" id="each"></span>
+      <p class="count"><strong id="paid">—</strong><span id="paid-of"></span></p>
       <div class="bar"><div id="bar"></div></div>
+      <p class="note" id="each"></p>
+      <ul class="paidlist" id="paidlist"></ul>
+      <a class="lasttx" id="lasttx" target="_blank" rel="noopener" hidden>İşlemi gör ↗</a>
     </div>
-    <div class="times">
-      <div><span class="label">Tespit ve oylama</span><strong id="detect">—</strong><span class="hint">düğmeden karara</span></div>
-      <div><span class="label">Zincirde ödeme</span><strong id="payout">—</strong><span class="hint">karardan son ödemeye</span></div>
-    </div>
-    <p class="lasttx" id="lasttx"></p>
-  </section>
-
-  <section class="panel">
-    <h2>Canlı akış <span class="tag">menü örnek</span></h2>
-    <ul class="feed" id="feed"><li class="empty">veri yok</li></ul>
   </section>
 </main>
 
 <footer class="foot">
   <span>Test MON'un gerçek para değeri yoktur. Ödeme, yarışmadaki oyuna bağlı değildir.</span>
+  <span class="join-hint">Katılmak için: burakkaradas1.github.io/uptime-bond</span>
   <span id="clock"></span>
 </footer>
 <script type="module" src="stage.js"></script>

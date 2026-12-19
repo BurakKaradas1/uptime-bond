@@ -3,96 +3,126 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#12463c">
+<meta name="theme-color" content="#f6f5f1">
 <meta name="robots" content="noindex">
 <title>Kesinti Kefili</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
 <style>
-  :root { --green:#12463c; --cream:#fff8ea; --ink:#23302c; --muted:#5c6a64; --red:#b3372b; --cafe:#12463c; --cafe-light:#e2f1eb; }
+  :root {
+    --canvas:#f6f5f1; --surface:#fff; --subtle:#efede7; --line:#e3e0d8;
+    --text:#17191c; --muted:#6b6e73; --faint:#c9c6be;
+    --accent:#1e6b52; --danger:#d2463b; --warn:#c98a1b;
+    --cafe:#1e6b52; --ease:cubic-bezier(.2,.7,.2,1);
+  }
   * { box-sizing:border-box; margin:0; }
   [hidden] { display:none !important; }
-  body { min-height:100dvh; display:flex; flex-direction:column; background:var(--cream); color:var(--ink); font:17px/1.5 system-ui,sans-serif; }
-  .awning { height:72px; background:repeating-linear-gradient(90deg,var(--cafe) 0 40px,#fff 40px 80px); border-bottom:6px solid #0c332c; transition:background .4s; }
-  [data-mode=down] .awning, [data-mode=voting] .awning { background:repeating-linear-gradient(90deg,var(--red) 0 40px,#fff 40px 80px); border-color:#7d241c; }
-  main { flex:1; width:100%; max-width:440px; margin:0 auto; padding:28px 22px 120px; }
-  .brand { font-weight:700; color:var(--green); margin-bottom:22px; }
-  h1 { font-size:30px; line-height:1.2; text-wrap:balance; margin-bottom:14px; }
-  h2 { font-size:19px; margin-bottom:10px; }
-  .sign { background:var(--cafe); color:#fff; border-radius:14px; padding:24px 22px; margin-bottom:18px; display:flex; gap:16px; align-items:center; box-shadow:0 6px 0 rgba(0,0,0,.18); transition:background .4s; }
-  .sign .icon { font-size:46px; line-height:1; background:rgba(255,255,255,.15); border-radius:12px; padding:10px; }
-  .sign p { opacity:.85; }
-  .sign strong { display:block; font-size:30px; line-height:1.15; overflow-wrap:anywhere; }
-  button, select { width:100%; min-height:56px; border:0; border-radius:12px; font:700 18px system-ui,sans-serif; }
-  button { margin-top:12px; background:var(--green); color:#fff; cursor:pointer; }
-  #join { margin-top:26px; }
-  select { background:#fff; color:var(--ink); border:2px solid #e6dcc6; padding:0 12px; font-weight:600; }
-  button:disabled, select:disabled { opacity:.55; }
-  button:focus-visible, select:focus-visible { outline:3px solid #e39a2d; outline-offset:3px; }
-  #status { font-size:21px; font-weight:700; }
-  #count { color:var(--muted); margin-bottom:14px; }
-  #message, #offline { color:var(--red); font-weight:600; margin-top:16px; }
+  body {
+    min-height:100dvh; display:flex; flex-direction:column; background:var(--canvas); color:var(--text);
+    font:400 16px/1.5 Geist,system-ui,-apple-system,"Segoe UI",sans-serif; font-variant-numeric:tabular-nums;
+    -webkit-font-smoothing:antialiased;
+  }
+  main { flex:1; width:100%; max-width:440px; margin:0 auto; padding:24px 20px 96px; }
+  .brand { display:flex; align-items:center; gap:8px; font-weight:500; font-size:14px; color:var(--text); margin-bottom:28px; }
+  .brand::before { content:""; width:16px; height:16px; border-radius:50%; background:var(--accent); }
+  h1 { font-size:30px; font-weight:600; line-height:1.15; letter-spacing:-.02em; text-wrap:balance; margin-bottom:10px; }
+  p { color:var(--muted); }
+  .dot { width:7px; height:7px; border-radius:50%; background:var(--faint); flex:none; transition:background .4s; }
+
   section { display:none; }
-  [data-view=loading] #loading, [data-view=start] #start, [data-view=registered] #registered, [data-view=full] #full { display:block; }
+  [data-view=loading] #loading, [data-view=start] #start, [data-view=registered] #registered, [data-view=full] #full { display:block; animation:rise .5s var(--ease) both; }
+  #start { padding-top:10vh; }
 
-  .alert { border-radius:14px; padding:18px 20px; margin-bottom:18px; background:#fff; border:3px solid var(--muted); }
-  .alert strong { display:block; font-size:24px; line-height:1.2; }
-  [data-mode=down] .alert, [data-mode=voting] .alert { background:var(--red); border-color:var(--red); color:#fff; animation:pulse 1.2s ease-in-out infinite; }
-  [data-mode=paying] .alert { background:#fff4dc; border-color:#e39a2d; }
-  [data-mode=paid] .alert, [data-mode=recovered] .alert { background:#e2f1eb; border-color:#1d6b5a; }
-  @keyframes pulse { 50% { transform:scale(1.015); box-shadow:0 0 0 8px rgba(179,55,43,.18); } }
+  button, select { width:100%; min-height:52px; border:0; border-radius:14px; font:500 16px Geist,system-ui,sans-serif; }
+  button { margin-top:12px; background:var(--text); color:#fff; cursor:pointer; transition:transform .15s var(--ease), opacity .2s; }
+  button:active:not(:disabled) { transform:scale(.98); }
+  #join { margin-top:24px; }
+  select {
+    appearance:none; background:var(--subtle) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='m3 4.5 3 3 3-3' fill='none' stroke='%236b6e73' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 16px center;
+    color:var(--text); padding:0 40px 0 16px;
+  }
+  button:disabled, select:disabled { opacity:.45; cursor:default; }
+  button:focus-visible, select:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 
-  .payment { background:var(--green); color:#fff; border-radius:14px; padding:22px; margin-bottom:18px; text-align:center; }
-  .payment p { opacity:.85; }
-  .payment strong { display:block; font-size:44px; line-height:1.1; margin:6px 0 10px; font-variant-numeric:tabular-nums; }
-  .payment a { color:#fff; font-weight:700; word-break:break-all; }
+  .card { background:var(--surface); border:1px solid var(--line); border-radius:20px; padding:18px; margin-bottom:12px; }
 
-  .card { background:#fff; border:2px solid #e6dcc6; border-radius:14px; padding:18px; margin-bottom:18px; }
-  .note { color:var(--muted); font-size:14px; margin-top:8px; }
-  .tag { display:inline-block; background:#e6dcc6; font-size:12px; font-weight:700; padding:1px 7px; border-radius:6px; vertical-align:middle; margin-left:6px; }
-  #order-result { margin-top:12px; font-weight:700; min-height:1.5em; }
-  #order-result.ok { color:#1d6b5a; }
-  #order-result.bad { color:var(--red); }
+  /* Outage, payment and recovery notes: a white card with one colored dot. */
+  .alert { display:flex; gap:12px; align-items:flex-start; animation:rise .45s var(--ease) both; }
+  .alert .dot { margin-top:8px; }
+  .alert strong { display:block; font-weight:600; }
+  .alert span { color:var(--muted); font-size:14px; }
+  [data-mode=down] .alert .dot, [data-mode=voting] .alert .dot { background:var(--danger); animation:ping 1.6s var(--ease) infinite; }
+  [data-mode=paying] .alert .dot { background:var(--warn); }
+  [data-mode=paid] .alert .dot, [data-mode=recovered] .alert .dot { background:var(--accent); }
+
+  .payment { background:var(--accent); color:#fff; border-radius:20px; padding:20px; margin-bottom:12px; animation:pop .6s var(--ease) both; }
+  .payment p { color:rgb(255 255 255 / .75); font-size:13px; }
+  .payment strong { display:block; font-size:40px; font-weight:600; letter-spacing:-.03em; line-height:1.1; margin:6px 0 14px; }
+  .payment a { color:#fff; font-size:14px; font-weight:500; text-decoration:none; }
+
+  .cafe { display:flex; flex-direction:column; gap:14px; }
+  .cafe-row { display:flex; align-items:center; gap:12px; min-width:0; }
+  .avatar { width:44px; height:44px; border-radius:12px; background:var(--cafe); color:#fff; display:grid; place-items:center; font-weight:600; font-size:15px; flex:none; transition:background .4s; }
+  #name { font-size:22px; font-weight:600; letter-spacing:-.01em; overflow-wrap:anywhere; line-height:1.2; }
+  .pill { align-self:flex-start; display:inline-flex; align-items:center; gap:7px; background:var(--subtle); border-radius:99px; padding:5px 12px; font-size:13px; font-weight:500; }
+  .pill[data-onchain=yes] .dot { background:var(--accent); }
+  .pill[data-onchain=no] .dot { background:var(--warn); }
+
+  .order-head { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:12px; }
+  .order-head h2 { font-size:15px; font-weight:600; }
+  .order-head span { color:var(--muted); font-size:12px; }
+  #order-result { margin-top:10px; font-size:14px; font-weight:500; min-height:1.5em; }
+  #order-result.ok { color:var(--accent); }
+  #order-result.bad { color:var(--danger); }
+  .note { color:var(--muted); font-size:13px; }
+  .hint { font-size:13px; margin-top:16px; }
+  #message, #offline { color:var(--danger); font-size:14px; font-weight:500; margin-top:14px; }
 
   .confetti { position:fixed; inset:0; pointer-events:none; overflow:hidden; z-index:5; }
-  .confetti i { position:absolute; top:-20px; width:10px; height:16px; border-radius:2px; animation:fall linear forwards; }
-  @keyframes fall { to { transform:translateY(110vh) rotate(720deg); } }
-  @media (prefers-reduced-motion: reduce) { .confetti { display:none; } .alert { animation:none !important; } }
+  .confetti i { position:absolute; top:-20px; width:7px; height:12px; border-radius:2px; animation:fall linear forwards; }
 
-  footer { position:fixed; left:0; right:0; bottom:0; background:var(--cream); border-top:1px solid #e6dcc6; padding:10px 22px calc(10px + env(safe-area-inset-bottom)); color:var(--muted); font-size:14px; text-align:center; z-index:4; }
+  @keyframes rise { from { opacity:0; transform:translateY(10px); } }
+  @keyframes pop { from { opacity:0; transform:translateY(14px) scale(.97); } }
+  @keyframes ping { 0% { box-shadow:0 0 0 0 rgb(210 70 59 / .45); } 80%,100% { box-shadow:0 0 0 7px rgb(210 70 59 / 0); } }
+  @keyframes fall { to { transform:translateY(110vh) rotate(540deg); } }
+  @media (prefers-reduced-motion: reduce) { *,*::before,*::after { animation:none !important; transition:none !important; } .confetti { display:none; } }
+
+  footer { position:fixed; left:0; right:0; bottom:0; background:var(--canvas); padding:10px 20px calc(12px + env(safe-area-inset-bottom)); color:var(--muted); font-size:12px; text-align:center; z-index:4; }
 </style>
 </head>
 <body data-view="loading" data-mode="calm">
-<div class="awning" aria-hidden="true"></div>
 <div class="confetti" id="confetti" aria-hidden="true"></div>
 <main>
   <p class="brand">Kesinti Kefili</p>
   <section id="loading"><h1>Yükleniyor</h1></section>
   <section id="start">
-    <h1>Bugün bir kafen var</h1>
-    <p>Katıl, sana bir kafe adı verelim. Akşamki sunumda kafenin sipariş sistemi çökecek, telafisi bu telefona gelecek.</p>
+    <h1>Bugün bir kafen var.</h1>
+    <p>Sana bir kafe verelim. Sunumda sistem çökecek, telafisi buraya gelecek.</p>
     <button id="join" type="button">Kafemi aç</button>
   </section>
   <section id="registered">
-    <div class="alert" id="alert" role="alert" hidden><strong id="alert-title"></strong><span id="alert-text"></span></div>
+    <div class="card alert" id="alert" role="alert" hidden><span class="dot"></span><div><strong id="alert-title"></strong><span id="alert-text"></span></div></div>
     <div class="payment" id="payment" aria-live="polite" hidden>
       <p>Kafene ödenen telafi</p>
       <strong id="pay-amount"></strong>
-      <a id="pay-tx" target="_blank" rel="noopener"></a>
+      <a id="pay-tx" target="_blank" rel="noopener">İşlemi gör ↗</a>
     </div>
-    <div class="sign"><span class="icon" id="icon" aria-hidden="true">☕</span><div><p>Senin kafen</p><strong id="name"></strong></div></div>
-    <p id="status" aria-live="polite"></p>
-    <p id="count"></p>
+    <div class="card cafe">
+      <div class="cafe-row"><span class="avatar" id="icon" aria-hidden="true"></span><strong id="name"></strong></div>
+      <span class="pill" id="pill"><span class="dot"></span><span id="status" aria-live="polite"></span></span>
+    </div>
     <div class="card">
-      <h2>Kafene sipariş ver <span class="tag">örnek</span></h2>
-      <label for="item" class="note" style="display:block;margin:0 0 6px">Ürün</label>
+      <div class="order-head"><h2><label for="item">Kafene sipariş ver</label></h2><span>örnek menü</span></div>
       <select id="item" disabled><option>Menü yükleniyor</option></select>
       <button id="order" type="button" disabled>Sipariş ver</button>
       <p id="order-result" aria-live="polite"></p>
       <p class="note" id="menu-note"></p>
     </div>
-    <p>Sunum sırasında bu sayfayı aynı telefonda ve aynı tarayıcıda yeniden aç.</p>
+    <p class="hint">Sunum sırasında bu sayfayı aynı telefonda ve aynı tarayıcıda yeniden aç.</p>
     <p id="offline" hidden>Bağlantı koptu. Kaydın duruyor, yeniden bağlanıyoruz.</p>
   </section>
-  <section id="full"><h1>Kontenjan doldu</h1><p>Sunumu perdeden izleyebilirsin.</p></section>
+  <section id="full"><h1>Kontenjan doldu.</h1><p>Sunumu perdeden izleyebilirsin.</p></section>
   <p id="message" role="alert"></p>
 </main>
 <footer>Test MON'un gerçek para değeri yoktur. Ödeme, yarışmadaki oyuna bağlı değildir. Ad, telefon veya e-posta istemiyoruz.</footer>

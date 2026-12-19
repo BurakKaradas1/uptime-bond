@@ -1,6 +1,6 @@
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { registrationMessage } from "./message.js";
-import { cafeLook, phoneMode, shortHash } from "./cafe.js";
+import { cafeLook, phoneMode } from "./cafe.js";
 import { orderOutcome, outageToWitness, witnessKey, witnessMessage, witnessOrderId } from "./witness.js";
 
 const KEY = "uptime-bond-key";
@@ -20,11 +20,11 @@ function showCustomer(data) {
   me = data;
   const look = cafeLook(data.name);
   document.body.style.setProperty("--cafe", look.color);
-  document.body.style.setProperty("--cafe-light", look.light);
-  $("icon").textContent = look.icon;
+  // Initials of the first two words, e.g. "Mavi Fincan 12" → "MF".
+  $("icon").textContent = data.name.split(" ").slice(0, 2).map((w) => w[0] ?? "").join("").toLocaleUpperCase("tr-TR");
   $("name").textContent = data.name;
   $("status").textContent = data.onchain ? "Güvence altındasın" : "Kaydın alındı, zincire yazılacak";
-  $("count").textContent = data.count != null ? `${data.count} kafe kayıtlı` : "";
+  $("pill").dataset.onchain = data.onchain ? "yes" : "no";
   show("registered");
   render();
 }
@@ -90,10 +90,10 @@ async function refresh(account) {
 
 const ALERTS = {
   calm: null,
-  down: ["Sipariş sistemi çöktü", "Gözcüler test siparişiyle kontrol ediyor. Bir şey yapmana gerek yok."],
-  voting: ["Gözcüler oy veriyor", "Üç gözcüden ikisi \"çöktü\" derse ödemen otomatik gelir."],
+  down: ["Sipariş sistemi çöktü", "Gözcüler kontrol ediyor. Bir şey yapmana gerek yok."],
+  voting: ["Gözcüler oy veriyor", "İkisi \"çöktü\" derse ödemen kendiliğinden gelir."],
   paying: ["Kesinti onaylandı", "Ödemen yolda. Bu sayfayı açık tut."],
-  paid: ["Telafin geldi", "Parayı hizmeti çöken firmanın teminatı ödedi."],
+  paid: ["Telafin geldi", "Parayı firmanın teminatı ödedi."],
   excluded: ["Bu kesintiye dahil değilsin", "Kaydın kesinti başladıktan sonra tamamlandı. Sonraki kesintiye dahilsin."],
   recovered: ["Servis düzeldi", "Gözcüler sistemin yeniden çalıştığını onayladı."],
 };
@@ -112,10 +112,8 @@ function render() {
   const payment = me?.payment;
   $("payment").hidden = !payment;
   if (payment) {
-    $("pay-amount").textContent = `+${payment.amount} MON`;
-    const link = $("pay-tx");
-    link.href = EXPLORER_TX + payment.tx;
-    link.textContent = `İşlemi gör: ${shortHash(payment.tx)}`;
+    $("pay-amount").textContent = `${payment.amount} MON`;
+    $("pay-tx").href = EXPLORER_TX + payment.tx;
     let seen = null;
     try { seen = localStorage.getItem(SEEN_PAYMENT); localStorage.setItem(SEEN_PAYMENT, payment.tx); } catch { /* storage blocked */ }
     if (seen !== payment.tx) celebrate();
@@ -127,8 +125,8 @@ function celebrate() {
   navigator.vibrate?.([120, 60, 120]);
   const box = $("confetti");
   box.replaceChildren();
-  const colors = ["#e39a2d", "#4cd39b", "#fff", "#b3372b", "#12463c"];
-  for (let i = 0; i < 60; i++) {
+  const colors = ["#1e6b52", "#17191c", "#c98a1b", "#e3e0d8"];
+  for (let i = 0; i < 40; i++) {
     const piece = document.createElement("i");
     piece.style.left = `${Math.random() * 100}%`;
     piece.style.background = colors[i % colors.length];
@@ -201,7 +199,7 @@ async function order() {
     const { res, ok } = await postOrder(orderId, $("item").value);
     if (ok) {
       result.className = "ok";
-      result.textContent = "Siparişin alındı. Perdeye bak!";
+      result.textContent = "Siparişin alındı. Perdeye bak.";
     } else {
       result.className = "bad";
       result.textContent = `Sipariş geçmedi: sistem hata verdi (${res.status}).`;
