@@ -149,7 +149,7 @@ export function createWorker({ contract, registry, onPayoutDone, now, log = cons
     async run() {
       while (!stopped) {
         await tick();
-        await sleep(intervalMs);
+        await sleep(settle.busy() ? busyIntervalMs : intervalMs);
       }
     },
   };

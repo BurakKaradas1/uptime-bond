@@ -253,6 +253,24 @@ test("registrations wait while an outage is open or unpaid", async () => {
   assert.equal(registry.waiting().length, 0);
 });
 
+test("looks more often while an outage is open", async () => {
+  const contract = fakeContract();
+  contract.customers.push(addr(1));
+  contract.open();
+  let reads = 0;
+  const getOutage = contract.getOutage;
+  contract.getOutage = async (id) => { if (++reads === 4) contract.decide(); return getOutage(id); };
+  const started = Date.now();
+  let paidAfter = null;
+  const w = createWorker({
+    contract, registry: registryWith(0), now, log: silent, intervalMs: 1000, busyIntervalMs: 5,
+    onPayoutDone: () => { paidAfter = Date.now() - started; w.stop(); },
+  });
+  await w.run();
+  assert.equal(contract.paid.length, 1);
+  assert.ok(paidAfter < 1000, `paid after ${paidAfter} ms`); // three waits of intervalMs would take 3 seconds
+});
+
 test("a payment problem does not stop registrations and is logged once", async () => {
   const contract = fakeContract();
   contract.fail.nextOutageId = [new Error("rpc down"), new Error("rpc down")];
