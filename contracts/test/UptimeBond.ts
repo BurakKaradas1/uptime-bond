@@ -363,13 +363,81 @@ describe("UptimeBond", () => {
   });
 
   describe("watcher stake", () => {
+    /** Real order: the company funds first, then the watchers register. */
+    async function fundedThenWatchersFixture() {
+      const [, server, w1, w2, w3] = await hre.viem.getWalletClients();
+      const bond = await hre.viem.deployContract("UptimeBond", [
+        server.account.address,
+        [w1.account.address, w2.account.address, w3.account.address],
+        PAYOUT,
+        MIN_STAKE,
+      ]);
+      const lock = BigInt(await time.latest()) + DAY;
+      await bond.write.fundBond([lock], { value: parseEther("1") });
+      const asW1 = await hre.viem.getContractAt("UptimeBond", bond.address, { client: { wallet: w1 } });
+      await asW1.write.registerWatcher({ value: MIN_STAKE });
+      return { bond, asW1, w1, lock };
+    }
+
     it("is returned after the lock ends, and the watcher cannot vote again", async () => {
-      const { asW1, lock } = await loadFixture(readyFixture);
+      const { bond, asW1, w1, lock } = await loadFixture(fundedThenWatchersFixture);
+      expect(await bond.read.watcherUnlockAt([w1.account.address])).to.equal(lock);
       await expect(asW1.write.withdrawWatcherBond()).to.be.rejectedWith("BondLocked");
       await time.increaseTo(lock);
       await asW1.write.withdrawWatcherBond();
+      expect(await bond.read.watcherStake([w1.account.address])).to.equal(0n);
       await expect(asW1.write.vote([1n, true])).to.be.rejectedWith("NotWatcher");
       await expect(asW1.write.registerWatcher({ value: MIN_STAKE })).to.be.rejectedWith("NotWatcher");
+    });
+
+    it("the company extending its lock does not hold the watcher's stake", async () => {
+      const { bond, asW1, w1, lock } = await loadFixture(fundedThenWatchersFixture);
+      await bond.write.fundBond([lock + 30n * DAY]); // no money, only a longer lock
+      await asW1.write.registerWatcher({ value: 1n }); // a top-up keeps the first date
+      expect(await bond.read.watcherUnlockAt([w1.account.address])).to.equal(lock);
+      await time.increaseTo(lock);
+      await asW1.write.withdrawWatcherBond();
+      expect(await bond.read.watcherStake([w1.account.address])).to.equal(0n);
+    });
+  });
+
+  describe("review fixes", () => {
+    it("rejects a lock in the past or now", async () => {
+      const { bond } = await loadFixture(deployFixture);
+      const now = BigInt(await time.latest());
+      await expect(bond.write.fundBond([0n], { value: 1n })).to.be.rejectedWith("InvalidLock");
+      await expect(bond.write.fundBond([now], { value: 1n })).to.be.rejectedWith("InvalidLock");
+    });
+
+    it("rejects a lock further than 365 days (e.g. milliseconds by mistake)", async () => {
+      const { bond } = await loadFixture(deployFixture);
+      const now = BigInt(await time.latest());
+      await expect(bond.write.fundBond([now * 1000n], { value: 1n })).to.be.rejectedWith("InvalidLock");
+      await expect(bond.write.fundBond([now + 366n * DAY], { value: 1n })).to.be.rejectedWith("InvalidLock");
+      await bond.write.fundBond([now + 300n * DAY], { value: 1n });
+    });
+
+    it("payBatch with a huge maxCount finishes a half-done payout", async () => {
+      const { bond, publicClient } = await loadFixture(downFixture);
+      await bond.write.payBatch([1n, 1n]);
+      await bond.write.payBatch([1n, 2n ** 256n - 1n]);
+      expect((await bond.read.getOutage([1n])).nextIndex).to.equal(3);
+      for (const c of makeCustomers(3)) {
+        expect(await publicClient.getBalance({ address: c })).to.equal(PAYOUT);
+      }
+    });
+
+    it("needs exactly three different, non-zero watchers and a server", async () => {
+      const [, server, w1, w2, w3] = await hre.viem.getWalletClients();
+      const s = server.account.address;
+      const [a, b, c] = [w1.account.address, w2.account.address, w3.account.address];
+      const deploy = (srv: Address, ws: Address[]) => hre.viem.deployContract("UptimeBond", [srv, ws, PAYOUT, MIN_STAKE]);
+      await expect(deploy(s, [a, b])).to.be.rejectedWith("InvalidConfig");
+      await expect(deploy(s, [a, b, c, s])).to.be.rejectedWith("InvalidConfig");
+      await expect(deploy(s, [a, a, b])).to.be.rejectedWith("InvalidConfig");
+      await expect(deploy(s, [a, zeroAddress, b])).to.be.rejectedWith("InvalidConfig");
+      await expect(deploy(zeroAddress, [a, b, c])).to.be.rejectedWith("InvalidConfig");
+      await deploy(s, [a, b, c]);
     });
   });
 
