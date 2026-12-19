@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createControl } from "./control.mjs";
+import { createControl, ordersEnv } from "./control.mjs";
 
 const TOKEN = "test-token-0123456789abcdef";
 const dir = mkdtempSync(join(tmpdir(), "uptime-bond-control-"));
@@ -75,6 +76,54 @@ test("really stops and starts the order system, and records the times", async ()
   assert.ok(started.events[1].at >= before);
   const saved = readFileSync(eventsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(saved, started.events);
+});
+
+test("still really stops when the event file cannot be written", async () => {
+  const blocker = join(dir, `${randomUUID()}-file`);
+  writeFileSync(blocker, "");
+  const ordersPort = await freePort();
+  // The event file would be inside a file, so every write fails.
+  const control = createControl({ token: TOKEN, ordersPort, eventsFile: join(blocker, "events.jsonl"), stdio: "ignore" });
+  controls.push(control);
+  const errors = [];
+  const original = console.error;
+  console.error = (...args) => errors.push(args.join(" "));
+  try {
+    await control.start();
+    await control.stop();
+  } finally {
+    console.error = original;
+  }
+  assert.equal(control.status().running, false);
+  await assert.rejects(placeOrder(`http://127.0.0.1:${ordersPort}`), (error) => error.cause?.code === "ECONNREFUSED");
+  assert.deepEqual(control.status().events.map((e) => e.type), ["up", "down"]);
+  assert.ok(errors.some((line) => line.startsWith("event file not written")));
+});
+
+test("does not record a false start when another program holds the port", async () => {
+  const other = createServer().listen(0, "127.0.0.1");
+  await once(other, "listening");
+  const busyControl = createControl({ token: TOKEN, ordersPort: other.address().port, stdio: "ignore" });
+  controls.push(busyControl);
+  await assert.rejects(busyControl.start(), (error) => error.code === "port-busy");
+  assert.deepEqual(busyControl.status(), { running: false, events: [] });
+  other.close();
+
+  // Through the page's API the reason comes back to the button.
+  const blocked = createServer().listen(0, "127.0.0.1");
+  await once(blocked, "listening");
+  const viaHttp = createControl({ token: TOKEN, ordersPort: blocked.address().port, stdio: "ignore" });
+  controls.push(viaHttp);
+  await new Promise((resolve) => viaHttp.server.listen(0, "127.0.0.1", resolve));
+  const res = await press(`http://127.0.0.1:${viaHttp.server.address().port}`, "/start");
+  assert.equal(res.status, 500);
+  assert.equal((await res.json()).error, "port-busy");
+  blocked.close();
+});
+
+test("gives the order system none of the secrets", () => {
+  const env = ordersEnv({ PATH: "x", CONTROL_TOKEN: "a", PRIVATE_KEY: "b", RPC_URL: "c" }, 8788);
+  assert.deepEqual(env, { PATH: "x", ORDERS_PORT: "8788" });
 });
 
 test("never writes the key to its log", async () => {

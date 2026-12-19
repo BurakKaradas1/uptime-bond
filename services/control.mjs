@@ -8,8 +8,19 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ORDERS_SCRIPT = fileURLToPath(new URL("./orders.mjs", import.meta.url));
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const digest = (value) => createHash("sha256").update(String(value)).digest();
+// SPEC "Gizli bilgiler": the internet-facing order system needs none of these.
+const SECRETS = ["CONTROL_TOKEN", "PRIVATE_KEY", "RPC_URL"];
+
+class StartError extends Error {
+  constructor(code) { super(`orders could not start: ${code}`); this.code = code; }
+}
+
+export function ordersEnv(env, ordersPort) {
+  const result = { ...env, ORDERS_PORT: String(ordersPort) };
+  for (const name of SECRETS) delete result[name];
+  return result;
+}
 
 export function createControl({ token, ordersPort, eventsFile, stdio = "inherit", env = process.env }) {
   if (typeof token !== "string" || token.length < 16) throw new Error("CONTROL_TOKEN must be at least 16 characters");
@@ -18,55 +29,62 @@ export function createControl({ token, ordersPort, eventsFile, stdio = "inherit"
 
   let child = null;
   const events = [];
-  const record = (type) => {
-    const event = { type, at: Date.now() };
+  // Recording must never stop the control from working: a failed write is only logged.
+  const record = (type, at = Date.now()) => {
+    const event = { type, at };
     events.push(event);
     if (events.length > 50) events.shift();
     if (eventsFile) {
-      mkdirSync(dirname(eventsFile), { recursive: true });
-      appendFileSync(eventsFile, `${JSON.stringify(event)}\n`);
+      try {
+        mkdirSync(dirname(eventsFile), { recursive: true });
+        appendFileSync(eventsFile, `${JSON.stringify(event)}\n`);
+      } catch (error) {
+        console.error(`event file not written: ${error.code ?? error.message}`);
+      }
     }
     console.log(`orders ${type} at ${new Date(event.at).toISOString()}`);
     return event;
   };
 
-  // The order system gets no secrets from this program.
-  const childEnv = { ...env, ORDERS_PORT: String(ordersPort) };
-  for (const name of ["CONTROL_TOKEN", "PRIVATE_KEY"]) delete childEnv[name];
+  const childEnv = ordersEnv(env, ordersPort);
 
   async function start() {
     if (child) return;
     // The ipc channel lets the order system notice when this program dies, so it never runs orphaned.
     const proc = spawn(process.execPath, [ORDERS_SCRIPT], { env: childEnv, stdio: [stdio, stdio, stdio, "ipc"] });
+    // "up" counts only when our own process says it listens. Another program on the port does not count.
+    const result = await new Promise((resolve) => {
+      let done = false;
+      const finish = (value) => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
+      const timer = setTimeout(() => finish({ type: "timeout" }), 10_000);
+      proc.on("message", (m) => { if (m?.type === "ready" || m?.type === "error") finish(m); });
+      // A message sent just before exiting may arrive after the exit event.
+      proc.once("exit", () => setTimeout(() => finish({ type: "exit" }), 100));
+      proc.once("error", () => finish({ type: "exit" }));
+    });
+    if (result.type !== "ready") {
+      if (proc.exitCode === null) proc.kill();
+      throw new StartError(result.code === "EADDRINUSE" ? "port-busy" : "start-failed");
+    }
     child = proc;
-    let exited = false;
     proc.once("exit", (code) => {
-      exited = true;
       if (child !== proc) return;
       child = null;
       record("crashed");
       console.error(`orders exited by itself (code ${code})`);
     });
-    // "up" is recorded only once orders are really accepted again.
-    for (let i = 0; i < 100 && !exited; i++) {
-      const ok = await fetch(`http://127.0.0.1:${ordersPort}/menu`, { signal: AbortSignal.timeout(1000) })
-        .then((res) => res.ok, () => false);
-      if (ok) { record("up"); return; }
-      await wait(50);
-    }
-    if (child === proc) { child = null; proc.kill(); }
-    throw new Error("orders did not start");
+    record("up");
   }
 
   async function stop() {
     const proc = child;
     if (!proc) return;
     child = null;
-    const event = record("down"); // the moment the button was pressed
+    const at = Date.now(); // the moment the button was pressed
     const gone = new Promise((resolve) => proc.once("exit", resolve));
     proc.kill();
     await gone;
-    return event;
+    return record("down", at);
   }
 
   // One action at a time, so a double click cannot start two copies.
@@ -90,7 +108,13 @@ export function createControl({ token, ordersPort, eventsFile, stdio = "inherit"
       if (!allowed(req.headers["x-control-token"])) return json(401, { error: "token" });
       if (req.method === "GET" && url.pathname === "/status") return json(200, status());
       if (req.method === "POST" && url.pathname === "/stop") { await serial(stop); return json(200, status()); }
-      if (req.method === "POST" && url.pathname === "/start") { await serial(start); return json(200, status()); }
+      if (req.method === "POST" && url.pathname === "/start") {
+        try { await serial(start); } catch (error) {
+          if (error instanceof StartError) return json(500, { error: error.code, ...status() });
+          throw error;
+        }
+        return json(200, status());
+      }
       return json(404, { error: "path" });
     } catch (error) {
       console.error("control request failed:", error.message);
@@ -142,7 +166,13 @@ const PAGE = `<!doctype html>
   const key = new URLSearchParams(location.search).get("key");
   const $ = (id) => document.getElementById(id);
   const names = { up: "açıldı", down: "kapatıldı", crashed: "kendiliğinden durdu" };
+  const problems = {
+    "port-busy": "Sipariş sistemi açılamadı: portunu başka bir program kullanıyor. Önce o programı kapat.",
+    "start-failed": "Sipariş sistemi açılamadı. Kumandanın ekranındaki yazıya bak.",
+  };
   let busy = false;
+  // The result of the last button stays on screen until the next button is pressed.
+  let actionError = "";
   function render(s) {
     $("state").textContent = s.running ? "Sipariş sistemi: çalışıyor" : "Sipariş sistemi: kapalı";
     $("state").className = s.running ? "up" : "down";
@@ -156,16 +186,18 @@ const PAGE = `<!doctype html>
   }
   async function call(method, path) {
     const res = await fetch(path, { method, headers: { "x-control-token": key } });
-    if (!res.ok) throw new Error(res.status === 401 ? "Anahtar geçersiz." : "Kumanda hata verdi.");
-    return res.json();
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(res.status === 401 ? "Anahtar geçersiz." : problems[data?.error] || "Kumanda hata verdi.");
+    return data;
   }
   async function act(path) {
-    busy = true; $("stop").disabled = $("start").disabled = true; $("error").textContent = "";
-    try { render(await call("POST", path)); } catch (e) { $("error").textContent = e.message; }
+    busy = true; $("stop").disabled = $("start").disabled = true;
+    actionError = ""; $("error").textContent = "";
+    try { render(await call("POST", path)); } catch (e) { actionError = e.message; }
     finally { busy = false; refresh(); }
   }
   async function refresh() {
-    try { render(await call("GET", "/status")); if (!busy) $("error").textContent = ""; }
+    try { render(await call("GET", "/status")); $("error").textContent = actionError; }
     catch (e) { $("state").textContent = "Kumandaya ulaşılamadı"; $("state").className = ""; $("error").textContent = e.message; }
   }
   $("stop").onclick = () => act("/stop");
@@ -190,7 +222,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const control = createControl({ token, ordersPort, eventsFile });
   control.server.listen(port, "127.0.0.1", async () => {
     console.log(`control ready on ${port}. Open /?key=<CONTROL_TOKEN> on this address.`);
-    await control.start().catch((error) => console.error(error.message));
+    await control.start().catch((error) => console.error(`${error.message}. Use the "Yeniden aç" button once it is fixed.`));
   });
   const quit = () => control.close().finally(() => process.exit(0));
   process.on("SIGINT", quit);
