@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { createWorker, readSettings, Status } from "./chain.mjs";
+import { payAll } from "./pay.mjs";
+import { openRegistry } from "./registry.mjs";
+
+const dir = mkdtempSync(join(tmpdir(), "uptime-bond-chain-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const SERVER = "0x00000000000000000000000000000000000000AA";
+const NOW = 1_800_000_000_000;
+const now = () => NOW;
+const silent = () => {};
+const addr = (n) => `0x${n.toString(16).padStart(40, "0")}`;
+let n = 0;
+const newFile = () => join(dir, `${++n}.json`);
+function registryWith(count, file = newFile()) {
+  const registry = openRegistry(file, 150);
+  registry.useContract("test:1");
+  for (let i = 1; i <= count; i++) registry.add(addr(i));
+  return registry;
+}
+
+// Follows the rules of UptimeBond.sol. `fail` holds errors thrown by the next calls of a method.
+function fakeContract({ capacity = 150, server = SERVER } = {}) {
+  const customers = [];
+  const outages = [];
+  const paid = [];
+  const sent = [];
+  const fail = {};
+  const maybeFail = (name) => { const error = fail[name]?.shift(); if (error) throw error; };
+  const revert = (reason) => { throw Object.assign(new Error("reverted"), { reason }); };
+  const tx = (name, ...args) => { sent.push([name, ...args]); return { hash: `0x${sent.length}`, block: BigInt(sent.length) }; };
+  return {
+    customers, outages, paid, sent, fail,
+    open: (secondsAgo = 0) => outages.push({ status: Status.Open, openedAt: BigInt(NOW / 1000 - secondsAgo), customerCount: customers.length, nextIndex: 0 }),
+    decide: () => { outages.at(-1).status = Status.Down; },
+    account: SERVER,
+    server: async () => server,
+    capacity: async () => BigInt(capacity),
+    customerCount: async () => BigInt(customers.length),
+    areCustomers: async (list) => { maybeFail("areCustomers"); return list.map((a) => customers.includes(a)); },
+    nextOutageId: async () => { maybeFail("nextOutageId"); return BigInt(outages.length + 1); },
+    getOutage: async (id) => ({ ...outages[Number(id) - 1] }),
+    async registerBatch(list) {
+      maybeFail("registerBatch");
+      for (const a of list) if (!customers.includes(a) && customers.length < capacity) customers.push(a);
+      const result = tx("registerBatch", list.length);
+      maybeFail("afterRegisterBatch");
+      return result;
+    },
+    async payBatch(id, max) {
+      maybeFail("payBatch");
+      const o = outages[Number(id) - 1];
+      if (o.status !== Status.Down) revert("NotDown");
+      const end = Math.min(o.customerCount, o.nextIndex + Number(max));
+      for (; o.nextIndex < end; o.nextIndex++) paid.push([Number(id), customers[o.nextIndex]]);
+      const result = tx("payBatch", Number(id));
+      maybeFail("afterPayBatch");
+      return result;
+    },
+    async closeExpired(id) {
+      maybeFail("closeExpired");
+      const o = outages[Number(id) - 1];
+      if (o.status !== Status.Open) revert("NotExpired");
+      o.status = Status.Expired;
+      return tx("closeExpired", Number(id));
+    },
+  };
+}
+const worker = (contract, registry, log = silent) => createWorker({ contract, registry, now, log });
+const count = (contract, name) => contract.sent.filter(([s]) => s === name).length;
+
+test("writes registrations in batches and marks them on chain", async () => {
+  const contract = fakeContract();
+  const file = newFile();
+  const registry = registryWith(120, file);
+  const w = worker(contract, registry);
+  for (let i = 0; i < 3; i++) await w.tick();
+  assert.deepEqual(contract.sent, [["registerBatch", 50], ["registerBatch", 50], ["registerBatch", 20]]);
+  assert.equal(registry.waiting().length, 0);
+  assert.equal(registry.find(addr(7)).onchain, true);
+  assert.equal(openRegistry(file, 150).waiting().length, 0);
+  await w.tick();
+  assert.equal(contract.sent.length, 3);
+});
+
+test("a phone that registers while a batch is being sent is not lost", async () => {
+  const contract = fakeContract();
+  const registry = registryWith(1);
+  const original = contract.registerBatch;
+  contract.registerBatch = async (list) => { registry.add(addr(99)); return original(list); };
+  const w = worker(contract, registry);
+  await w.tick();
+  assert.deepEqual(registry.waiting(), [addr(99)]);
+  await w.tick();
+  assert.deepEqual(registry.waiting(), []);
+  assert.equal(registry.find(addr(99)).onchain, true);
+});
+
+test("after a restart it does not write again what is already on chain", async () => {
+  const contract = fakeContract();
+  contract.fail.afterRegisterBatch = [new Error("no receipt")];
+  const file = newFile();
+  await worker(contract, registryWith(3, file)).tick();
+  const registry = openRegistry(file, 150);
+  assert.equal(registry.waiting().length, 3);
+  await worker(contract, registry).tick();
+  assert.equal(registry.waiting().length, 0);
+  assert.equal(count(contract, "registerBatch"), 1);
+});
+
+test("a new contract gets every registration again, names stay", async () => {
+  const file = newFile();
+  const registry = registryWith(3, file);
+  await worker(fakeContract(), registry).tick();
+  const name = registry.find(addr(2)).name;
+  const again = openRegistry(file, 150);
+  again.useContract("test:1");
+  assert.equal(again.waiting().length, 0);
+  again.useContract("test:2");
+  assert.equal(again.waiting().length, 3);
+  const contract = fakeContract();
+  await worker(contract, again).tick();
+  assert.equal(contract.customers.length, 3);
+  assert.equal(again.find(addr(2)).name, name);
+});
+
+test("reads a file written before contracts were recorded", () => {
+  const file = newFile();
+  writeFileSync(file, JSON.stringify({ customers: [{ address: addr(1), name: "Mavi Fincan 1", onchain: false, registeredAt: "x" }] }));
+  const registry = openRegistry(file, 150);
+  registry.useContract("test:1");
+  assert.equal(registry.find(addr(1)).name, "Mavi Fincan 1");
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).contract, "test:1");
+});
+
+test("a full contract is not sent more registrations", async () => {
+  const contract = fakeContract({ capacity: 2 });
+  const registry = registryWith(3);
+  const lines = [];
+  const w = worker(contract, registry, (l) => lines.push(l));
+  for (let i = 0; i < 4; i++) await w.tick();
+  assert.deepEqual(contract.sent, [["registerBatch", 2]]);
+  assert.deepEqual(registry.waiting(), [addr(3)]);
+  assert.equal(lines.filter((l) => l.includes("full")).length, 1);
+});
+
+test("a wallet that is not the server sends no registration but still pays", async () => {
+  const contract = fakeContract({ server: addr(5) });
+  contract.customers.push(addr(1));
+  contract.open(); contract.decide();
+  const lines = [];
+  const w = worker(contract, registryWith(2), (l) => lines.push(l));
+  await w.tick(); await w.tick();
+  assert.equal(count(contract, "registerBatch"), 0);
+  assert.equal(contract.paid.length, 1);
+  assert.equal(lines.filter((l) => l.includes("not the contract's server")).length, 1);
+});
+
+test("pays everyone once after the decision, nobody before it", async () => {
+  const contract = fakeContract();
+  const w = worker(contract, registryWith(60));
+  await w.tick(); await w.tick();
+  contract.open();
+  await w.tick();
+  assert.equal(contract.paid.length, 0);
+  contract.decide();
+  await w.tick();
+  assert.equal(count(contract, "payBatch"), 3);
+  assert.equal(contract.paid.length, 60);
+  assert.equal(new Set(contract.paid.map(([, a]) => a)).size, 60);
+  await w.tick();
+  assert.equal(count(contract, "payBatch"), 3);
+});
+
+test("a restarted server finishes a half-done payout", async () => {
+  const contract = fakeContract();
+  for (let i = 1; i <= 60; i++) contract.customers.push(addr(i));
+  contract.open(); contract.decide();
+  contract.fail.afterPayBatch = [new Error("no receipt")];
+  await worker(contract, registryWith(0)).tick();
+  assert.equal(contract.paid.length, 25);
+  await worker(contract, registryWith(0)).tick();
+  assert.equal(contract.paid.length, 60);
+  assert.equal(new Set(contract.paid.map(([, a]) => a)).size, 60);
+});
+
+test("an unpaid older outage is finished even when a newer one is open", async () => {
+  const contract = fakeContract();
+  contract.customers.push(addr(1), addr(2));
+  contract.open(); contract.decide(); contract.open();
+  const w = worker(contract, registryWith(0));
+  await w.tick();
+  assert.deepEqual(contract.paid.map(([id]) => id), [1, 1]);
+  contract.decide();
+  await w.tick();
+  assert.equal(contract.paid.filter(([id]) => id === 2).length, 2);
+});
+
+test("closes an outage only after its voting time is over", async () => {
+  const contract = fakeContract();
+  contract.open(59);
+  const w = worker(contract, registryWith(0));
+  await w.tick();
+  assert.equal(contract.sent.length, 0);
+  contract.outages[0].openedAt -= 1n;
+  contract.fail.closeExpired = [Object.assign(new Error("reverted"), { reason: "NotExpired" })];
+  await w.tick();
+  assert.equal(contract.outages[0].status, Status.Open);
+  await w.tick(); await w.tick();
+  assert.deepEqual(contract.sent, [["closeExpired", 1]]);
+});
+
+test("a payment problem does not stop registrations and is logged once", async () => {
+  const contract = fakeContract();
+  contract.fail.nextOutageId = [new Error("rpc down"), new Error("rpc down")];
+  const registry = registryWith(2);
+  const lines = [];
+  const w = worker(contract, registry, (l) => lines.push(l));
+  await w.tick(); await w.tick(); await w.tick();
+  assert.equal(registry.waiting().length, 0);
+  assert.equal(lines.filter((l) => l.includes("rpc down")).length, 1);
+  assert.ok(lines.includes("payment works again"));
+});
+
+test("the backup command waits for the vote, survives an error and pays everyone", async () => {
+  const contract = fakeContract();
+  for (let i = 1; i <= 30; i++) contract.customers.push(addr(i));
+  contract.open();
+  contract.fail.payBatch = [new Error("rpc down")];
+  const lines = [];
+  const log = (l) => { lines.push(l); if (l.includes("waiting")) contract.decide(); };
+  assert.equal(await payAll({ contract, now, log, waitMs: 1 }), true);
+  assert.equal(contract.paid.length, 30);
+  assert.ok(lines.some((l) => l.includes("rpc down")));
+});
+
+test("the backup command gives up instead of claiming success", async () => {
+  const contract = fakeContract();
+  contract.fail.nextOutageId = Array.from({ length: 3 }, () => new Error("rpc down"));
+  assert.equal(await payAll({ contract, now, log: silent, waitMs: 1, maxFails: 3 }), false);
+});
+
+test("refuses to start without complete settings and never shows the key", () => {
+  const env = { BOND_ENV: "stage", RPC_URL: "http://rpc.test", PRIVATE_KEY: `0x${"1".repeat(64)}` };
+  const deployments = { stage: { chainId: 10143, uptimeBond: addr(9), block: 0 } };
+  assert.equal(readSettings(env, deployments).address, addr(9));
+  assert.throws(() => readSettings({ ...env, BOND_ENV: undefined }, deployments), /BOND_ENV/);
+  assert.throws(() => readSettings({ ...env, BOND_ENV: "rehearsal" }, deployments), /no rehearsal contract/);
+  assert.throws(() => readSettings({ ...env, RPC_URL: "" }, deployments), /RPC_URL/);
+  assert.throws(() => readSettings({ ...env, PRIVATE_KEY: "secret-value" }, deployments), (e) => /PRIVATE_KEY/.test(e.message) && !e.message.includes("secret-value"));
+});

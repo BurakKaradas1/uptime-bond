@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { isAddress, verifyMessage } from "viem";
 import { registrationMessage } from "../screens/phone/message.js";
+import { connectContract, createWorker, loadSettings, reasonOf } from "./chain.mjs";
 import { openRegistry } from "./registry.mjs";
 
 const MAX_BODY = 2048;
@@ -83,9 +84,28 @@ export function createApp({ registry, origins, limit = 300, windowMs = 60_000 })
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  let settings, contract;
+  try {
+    settings = loadSettings();
+    contract = connectContract(settings);
+  } catch (error) {
+    console.error(reasonOf(error));
+    process.exit(1);
+  }
   const port = Number(process.env.PORT ?? 8787);
   const origins = (process.env.PHONE_ORIGINS ?? "https://burakkaradas1.github.io").split(",");
   const file = fileURLToPath(new URL("../data/registrations.json", import.meta.url));
   const registry = openRegistry(process.env.DATA_FILE ?? file, 150);
-  createApp({ registry, origins }).listen(port, "127.0.0.1", () => console.log(`server ready on ${port}, ${registry.count()} registered, origins: ${origins}`));
+  const app = createApp({ registry, origins });
+  // Only the program that holds the port may change the file and send transactions: a second copy stops here.
+  app.on("error", (error) => {
+    console.error(`server could not listen on ${port}: ${error.code ?? error.message}`);
+    process.exit(1);
+  });
+  app.listen(port, "127.0.0.1", () => {
+    registry.useContract(`${settings.chainId}:${settings.address.toLowerCase()}`);
+    console.log(`server ready on ${port}, ${registry.count()} registered, origins: ${origins}`);
+    console.log(`writing to ${settings.name} contract ${settings.address} from ${contract.account}`);
+    createWorker({ contract, registry }).run();
+  });
 }

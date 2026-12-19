@@ -10,18 +10,22 @@ export const cafeName = (n) => `${FIRST[(n - 1) % FIRST.length]} ${SECOND[(n - 1
 
 export function openRegistry(file, capacity) {
   let customers = [];
+  let contract; // the contract that the "onchain" values belong to
   try {
-    customers = JSON.parse(readFileSync(file, "utf8")).customers;
+    ({ customers, contract } = JSON.parse(readFileSync(file, "utf8")));
   } catch (error) {
     // Only a missing file means "start empty". A damaged file must not be overwritten.
     if (error.code !== "ENOENT") throw error;
   }
-  const byAddress = new Map(customers.map((c) => [c.address, c]));
+  let byAddress = new Map(customers.map((c) => [c.address, c]));
 
+  // The file is written first: memory never claims something that a restart would forget.
   const save = (next) => {
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(`${file}.tmp`, JSON.stringify({ customers: next }, null, 2));
+    writeFileSync(`${file}.tmp`, JSON.stringify({ contract, customers: next }, null, 2));
     renameSync(`${file}.tmp`, file);
+    customers = next;
+    byAddress = new Map(next.map((c) => [c.address, c]));
   };
 
   return {
@@ -34,11 +38,20 @@ export function openRegistry(file, capacity) {
       if (existing) return existing;
       if (customers.length >= capacity) return null;
       const customer = { address: key, name: cafeName(customers.length + 1), onchain: false, registeredAt: new Date().toISOString() };
-      const next = [...customers, customer];
-      save(next);
-      customers = next;
-      byAddress.set(key, customer);
+      save([...customers, customer]);
       return customer;
+    },
+    /** Call once at start. With a new contract everyone has to be written again. */
+    useContract(key) {
+      if (contract === key) return;
+      contract = key;
+      save(customers.map((c) => ({ ...c, onchain: false })));
+    },
+    waiting: () => customers.filter((c) => !c.onchain).map((c) => c.address),
+    markOnchain(addresses) {
+      if (addresses.length === 0) return;
+      const done = new Set(addresses.map((a) => a.toLowerCase()));
+      save(customers.map((c) => (done.has(c.address) ? { ...c, onchain: true } : c)));
     },
   };
 }

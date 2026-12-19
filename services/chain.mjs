@@ -1,0 +1,223 @@
+// Writes registrations to the contract and carries every payout to the end.
+// Progress is always read from the contract, never remembered here, so a restart simply continues.
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { createPublicClient, createWalletClient, http, parseAbi, BaseError } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { monadTestnet } from "viem/chains";
+
+export const Status = { None: 0, Open: 1, Down: 2, Rejected: 3, Expired: 4 };
+const VOTE_WINDOW_S = 60; // UptimeBond.VOTE_WINDOW
+const REGISTER_BATCH = 50;
+const PAY_BATCH = 25;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Only the short text: the long one contains the RPC address, which may hold an access key.
+export const reasonOf = (error) => error.reason ?? error.shortMessage ?? error.message;
+
+/**
+ * Pays decided outages and closes expired ones.
+ * contract: { nextOutageId(), getOutage(id, block?), payBatch(id, max), closeExpired(id) }.
+ * Writes return { hash, block }. Reading at that block avoids an RPC node that is a little behind.
+ */
+export function createSettler({ contract, now = Date.now, log = console.log }) {
+  let from = 1n; // every outage before this one is finished
+
+  // Returns true when nothing is left to pay or to wait for.
+  async function settleOne(id) {
+    let outage = await contract.getOutage(id);
+    if (Number(outage.status) === Status.Open) {
+      if (now() / 1000 < Number(outage.openedAt) + VOTE_WINDOW_S) return false;
+      try {
+        const { hash } = await contract.closeExpired(id);
+        log(`outage ${id} expired, closed: ${hash}`);
+        return true;
+      } catch (error) {
+        // Our clock is ahead, or a late vote or a new outage changed it first: look again next time.
+        if (error.reason === "NotExpired") return false;
+        throw error;
+      }
+    }
+    if (Number(outage.status) !== Status.Down) return true;
+    while (outage.nextIndex < outage.customerCount) {
+      const { hash, block } = await contract.payBatch(id, BigInt(PAY_BATCH));
+      outage = await contract.getOutage(id, block);
+      log(`outage ${id}: ${outage.nextIndex}/${outage.customerCount} payments processed: ${hash}`);
+    }
+    return true;
+  }
+
+  /** One pass over the unfinished outages. Returns true when all of them are finished. */
+  return async function settle() {
+    const next = await contract.nextOutageId();
+    let allDone = true;
+    for (let id = from; id < next; id++) {
+      if (!(await settleOne(id))) allDone = false;
+      else if (allDone) from = id + 1n;
+    }
+    return allDone;
+  };
+}
+
+/**
+ * Sends waiting registrations in batches.
+ * contract: { server(), account, customerCount(), capacity(), areCustomers(addresses, block?), registerBatch(addresses) }.
+ */
+export function createRegistrar({ contract, registry, log = console.log }) {
+  let allowed = null;
+  let saidFull = false;
+
+  return async function register() {
+    const waiting = registry.waiting();
+    if (waiting.length === 0) return;
+
+    // Some may be on chain already: the server stopped before it could save the result.
+    const known = await contract.areCustomers(waiting);
+    registry.markOnchain(waiting.filter((_, i) => known[i]));
+    const missing = waiting.filter((_, i) => !known[i]);
+    if (missing.length === 0) return;
+
+    allowed ??= (await contract.server()).toLowerCase() === contract.account.toLowerCase();
+    if (!allowed) throw new Error(`this wallet (${contract.account}) is not the contract's server, registrations cannot be written`);
+
+    // A full contract skips the rest without an error, so sending more would only burn gas.
+    const room = Number((await contract.capacity()) - (await contract.customerCount()));
+    if (room <= 0) {
+      if (!saidFull) log(`the contract is full, ${missing.length} registrations cannot be written`);
+      saidFull = true;
+      return;
+    }
+    const batch = missing.slice(0, Math.min(room, REGISTER_BATCH));
+    const { hash, block } = await contract.registerBatch(batch);
+    const added = await contract.areCustomers(batch, block);
+    const written = batch.filter((_, i) => added[i]);
+    registry.markOnchain(written);
+    log(`${written.length} registrations written: ${hash}`);
+  };
+}
+
+/** The server's loop. One step at a time; payments go first. A failed step is tried again on the next round. */
+export function createWorker({ contract, registry, now, log = console.log, intervalMs = 1000 }) {
+  const steps = {
+    payment: createSettler({ contract, now, log }),
+    registration: createRegistrar({ contract, registry, log }),
+  };
+  const lastError = {};
+  let stopped = false;
+
+  async function tick() {
+    for (const [name, step] of Object.entries(steps)) {
+      try {
+        await step();
+        if (lastError[name]) log(`${name} works again`);
+        lastError[name] = null;
+      } catch (error) {
+        const reason = reasonOf(error);
+        if (reason !== lastError[name]) log(`${name} failed, will retry: ${reason}`);
+        lastError[name] = reason;
+      }
+    }
+  }
+  return {
+    tick,
+    stop: () => { stopped = true; },
+    async run() {
+      while (!stopped) {
+        await tick();
+        await sleep(intervalMs);
+      }
+    },
+  };
+}
+
+const ABI = parseAbi([
+  "struct Outage { uint8 status; bool recovered; uint64 openedAt; uint8 downVotes; uint8 upVotes; uint32 customerCount; uint32 nextIndex; uint256 amountEach; }",
+  "function MAX_CUSTOMERS() view returns (uint256)",
+  "function server() view returns (address)",
+  "function customerCount() view returns (uint256)",
+  "function isCustomer(address account) view returns (bool)",
+  "function nextOutageId() view returns (uint256)",
+  "function getOutage(uint256 outageId) view returns (Outage)",
+  "function registerBatch(address[] customers)",
+  "function payBatch(uint256 outageId, uint256 maxCount)",
+  "function closeExpired(uint256 outageId)",
+  ...["NotServer", "NotDown", "NotExpired", "Reentrancy"].map((name) => `error ${name}()`),
+]);
+
+/** Real contract over viem. All transactions go through one queue, each waits for the one before it. */
+export function connectContract({ rpcUrl, privateKey, address, chainId, receiptTimeoutMs = 30_000 }) {
+  if (chainId !== monadTestnet.id) throw new Error(`deployments.json has chain ${chainId}, expected ${monadTestnet.id}`);
+  const account = privateKeyToAccount(privateKey);
+  const transport = http(rpcUrl);
+  const publicClient = createPublicClient({ chain: monadTestnet, transport, pollingInterval: 500 });
+  const walletClient = createWalletClient({ chain: monadTestnet, transport, account });
+
+  const read = (functionName, args = [], blockNumber) => publicClient.readContract({ address, abi: ABI, functionName, args, blockNumber });
+
+  let nextNonce = 0;
+  async function send(functionName, args) {
+    try {
+      // The simulation costs no gas and gives the contract's own error name.
+      await publicClient.simulateContract({ address, abi: ABI, functionName, args, account });
+      const gas = await publicClient.estimateContractGas({ address, abi: ABI, functionName, args, account });
+      // Count only mined transactions: if an earlier one is stuck, this one takes its place instead of waiting
+      // behind it. Both are safe to lose or repeat, because the contract skips what is already done.
+      const nonce = Math.max(nextNonce, await publicClient.getTransactionCount({ address: account.address, blockTag: "latest" }));
+      // writeContract also checks that the RPC is on the right chain before it signs.
+      const hash = await walletClient.writeContract({ address, abi: ABI, functionName, args, nonce, gas: (gas * 12n) / 10n });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: receiptTimeoutMs, checkReplacement: false });
+      nextNonce = nonce + 1;
+      if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted`);
+      return { hash, block: receipt.blockNumber };
+    } catch (error) {
+      const name = error instanceof BaseError ? error.walk((e) => e?.data?.errorName)?.data?.errorName : undefined;
+      throw Object.assign(new Error(error.shortMessage ?? error.message), { reason: name });
+    }
+  }
+  let queue = Promise.resolve();
+  const write = (functionName, args) => {
+    const job = queue.then(() => send(functionName, args));
+    queue = job.catch(() => {});
+    return job;
+  };
+
+  return {
+    account: account.address,
+    server: () => read("server"),
+    capacity: () => read("MAX_CUSTOMERS"),
+    customerCount: () => read("customerCount"),
+    // One call for the whole list: the public RPC allows only 20 calls a second.
+    areCustomers: (addresses, blockNumber) => publicClient.multicall({
+      contracts: addresses.map((a) => ({ address, abi: ABI, functionName: "isCustomer", args: [a] })),
+      allowFailure: false,
+      deployless: true,
+      batchSize: 0,
+      blockNumber,
+    }),
+    nextOutageId: () => read("nextOutageId"),
+    getOutage: (id, blockNumber) => read("getOutage", [id], blockNumber),
+    registerBatch: (addresses) => write("registerBatch", [addresses]),
+    payBatch: (id, max) => write("payBatch", [id, max]),
+    closeExpired: (id) => write("closeExpired", [id]),
+  };
+}
+
+/** Picks the contract from deployments.json. Throws a readable message when a setting is missing. */
+export function readSettings(env, deployments) {
+  const { BOND_ENV, RPC_URL, PRIVATE_KEY } = env;
+  if (BOND_ENV !== "rehearsal" && BOND_ENV !== "stage") throw new Error("BOND_ENV must be rehearsal or stage.");
+  if (!RPC_URL) throw new Error("RPC_URL is missing. Put it in .env.");
+  // Never print the value itself.
+  if (!/^0x[0-9a-fA-F]{64}$/.test(PRIVATE_KEY ?? "")) throw new Error("PRIVATE_KEY is missing or not a 0x... key. Put it in .env.");
+  const deployment = deployments[BOND_ENV];
+  if (!deployment?.uptimeBond) throw new Error(`deployments.json has no ${BOND_ENV} contract.`);
+  return { name: BOND_ENV, rpcUrl: RPC_URL, privateKey: PRIVATE_KEY, address: deployment.uptimeBond, chainId: deployment.chainId };
+}
+
+/** Settings for the programs: .env and deployments.json at the repo root. */
+export function loadSettings() {
+  const envFile = fileURLToPath(new URL("../.env", import.meta.url));
+  if (existsSync(envFile)) process.loadEnvFile(envFile);
+  const file = new URL("../deployments.json", import.meta.url);
+  return readSettings(process.env, existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {});
+}
