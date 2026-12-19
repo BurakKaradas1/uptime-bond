@@ -70,6 +70,7 @@ contract UptimeBond is IUptimeBond {
     error TransferFailed();
     error Reentrancy();
     error InvalidLock();
+    error BondNotLocked();
     error InvalidConfig();
 
     modifier onlyCompany() {
@@ -139,6 +140,8 @@ contract UptimeBond is IUptimeBond {
         if (stake < minWatcherStake()) revert NotEnoughStake();
         watcherStake[msg.sender] = stake;
         if (!_watcherJoined[msg.sender]) {
+            // Without a running lock the exit date would already be over and the watcher could leave at any time.
+            if (lockUntil <= block.timestamp) revert BondNotLocked();
             _watcherJoined[msg.sender] = true;
             watcherUnlockAt[msg.sender] = lockUntil;
         }
