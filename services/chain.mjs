@@ -10,6 +10,7 @@ export const Status = { None: 0, Open: 1, Down: 2, Rejected: 3, Expired: 4 };
 const VOTE_WINDOW_S = 60; // UptimeBond.VOTE_WINDOW
 const REGISTER_BATCH = 50;
 const PAY_BATCH = 25;
+const REPLACE_TRIES = 5;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Only the short text: the long one contains the RPC address, which may hold an access key.
@@ -24,6 +25,7 @@ export const reasonOf = (error) => error.reason ?? error.shortMessage ?? error.m
  */
 export function createSettler({ contract, onPayoutDone, now = Date.now, log = console.log }) {
   let from = 1n; // every outage before this one is finished
+  let busy = false; // an outage is being voted on or paid
 
   async function payoutDone(id) {
     try {
@@ -37,7 +39,10 @@ export function createSettler({ contract, onPayoutDone, now = Date.now, log = co
   async function settleOne(id) {
     let outage = await contract.getOutage(id);
     if (Number(outage.status) === Status.Open) {
-      if (now() / 1000 < Number(outage.openedAt) + VOTE_WINDOW_S) return false;
+      if (now() / 1000 < Number(outage.openedAt) + VOTE_WINDOW_S) {
+        busy = true;
+        return false;
+      }
       try {
         const { hash } = await contract.closeExpired(id);
         log(`outage ${id} expired, closed: ${hash}`);
@@ -49,25 +54,31 @@ export function createSettler({ contract, onPayoutDone, now = Date.now, log = co
       }
     }
     if (Number(outage.status) !== Status.Down) return true;
+    const before = busy;
+    busy ||= outage.nextIndex < outage.customerCount; // stays true when a payment fails below
     while (outage.nextIndex < outage.customerCount) {
       const { hash, block } = await contract.payBatch(id, BigInt(PAY_BATCH));
       outage = await contract.getOutage(id, block);
       log(`outage ${id}: ${outage.nextIndex}/${outage.customerCount} payments processed: ${hash}`);
     }
+    busy = before;
     payoutDone(id);
     return true;
   }
 
   /** One pass over the unfinished outages. Returns true when all of them are finished. */
-  return async function settle() {
+  async function settle() {
     const next = await contract.nextOutageId();
+    busy = false;
     let allDone = true;
     for (let id = from; id < next; id++) {
       if (!(await settleOne(id))) allDone = false;
       else if (allDone) from = id + 1n;
     }
     return allDone;
-  };
+  }
+  settle.busy = () => busy;
+  return settle;
 }
 
 /**
@@ -107,12 +118,15 @@ export function createRegistrar({ contract, registry, log = console.log }) {
   };
 }
 
-/** The server's loop. One step at a time; payments go first. A failed step is tried again on the next round. */
-export function createWorker({ contract, registry, onPayoutDone, now, log = console.log, intervalMs = 1000 }) {
-  const steps = {
-    payment: createSettler({ contract, onPayoutDone, now, log }),
-    registration: createRegistrar({ contract, registry, log }),
-  };
+/**
+ * The server's loop. One step at a time; payments go first. A failed step is tried again on the next round.
+ * While an outage is open or being paid, registrations wait: a payment would have to queue behind them,
+ * and people who join now are not part of that outage anyway.
+ */
+export function createWorker({ contract, registry, onPayoutDone, now, log = console.log, intervalMs = 1000, busyIntervalMs = 500 }) {
+  const settle = createSettler({ contract, onPayoutDone, now, log });
+  const register = createRegistrar({ contract, registry, log });
+  const steps = { payment: settle, registration: async () => { if (!settle.busy()) await register(); } };
   const lastError = {};
   let stopped = false;
 
@@ -155,6 +169,12 @@ const ABI = parseAbi([
   ...["NotServer", "NotDown", "NotExpired", "Reentrancy"].map((name) => `error ${name}()`),
 ]);
 
+// Nodes replace a waiting transaction only when both fees are at least 10% higher. 20% leaves room.
+const raise = (fee) => (fee * 12n) / 10n + 1n;
+const higher = (a, b) => (a > b ? a : b);
+// The node still holds a transaction with this nonce and wants a higher fee. The wording differs between nodes.
+const isFeeRefusal = (error) => /underpriced|already known|higher priority/i.test(`${error.details ?? ""} ${error.message}`);
+
 /** Real contract over viem. All transactions go through one queue, each waits for the one before it. */
 export function connectContract({ rpcUrl, privateKey, address, chainId, receiptTimeoutMs = 30_000 }) {
   if (chainId !== monadTestnet.id) throw new Error(`deployments.json has chain ${chainId}, expected ${monadTestnet.id}`);
@@ -166,16 +186,43 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
   const read = (functionName, args = [], blockNumber) => publicClient.readContract({ address, abi: ABI, functionName, args, blockNumber });
 
   let nextNonce = 0;
+  let last = null; // nonce and fees of the last transaction that was sent, or refused because of its fee
+
+  async function feesFor(nonce) {
+    const { maxFeePerGas, maxPriorityFeePerGas } = await publicClient.estimateFeesPerGas();
+    if (last?.nonce !== nonce) return { maxFeePerGas, maxPriorityFeePerGas };
+    return {
+      maxFeePerGas: higher(maxFeePerGas, raise(last.maxFeePerGas)),
+      maxPriorityFeePerGas: higher(maxPriorityFeePerGas, raise(last.maxPriorityFeePerGas)),
+    };
+  }
+
+  // A refusal is also how we learn about a stuck transaction from before a restart: raise the fee and try again.
+  async function broadcast(request, nonce) {
+    for (let attempt = 1; ; attempt++) {
+      const fees = await feesFor(nonce);
+      try {
+        // writeContract also checks that the RPC is on the right chain before it signs.
+        const hash = await walletClient.writeContract({ ...request, nonce, ...fees });
+        last = { nonce, ...fees };
+        return hash;
+      } catch (error) {
+        if (!isFeeRefusal(error)) throw error;
+        last = { nonce, ...fees };
+        if (attempt >= REPLACE_TRIES) throw error;
+      }
+    }
+  }
+
   async function send(functionName, args) {
     try {
       // The simulation costs no gas and gives the contract's own error name.
       await publicClient.simulateContract({ address, abi: ABI, functionName, args, account });
       const gas = await publicClient.estimateContractGas({ address, abi: ABI, functionName, args, account });
-      // Count only mined transactions: if an earlier one is stuck, this one takes its place instead of waiting
-      // behind it. Both are safe to lose or repeat, because the contract skips what is already done.
+      // Count only mined transactions: if an earlier one is stuck, this one takes its place (with a higher
+      // fee) instead of waiting behind it. Both are safe to lose or repeat, because the contract skips what is already done.
       const nonce = Math.max(nextNonce, await publicClient.getTransactionCount({ address: account.address, blockTag: "latest" }));
-      // writeContract also checks that the RPC is on the right chain before it signs.
-      const hash = await walletClient.writeContract({ address, abi: ABI, functionName, args, nonce, gas: (gas * 12n) / 10n });
+      const hash = await broadcast({ address, abi: ABI, functionName, args, gas: (gas * 12n) / 10n }, nonce);
       const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: receiptTimeoutMs, checkReplacement: false });
       nextNonce = nonce + 1;
       if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted`);
