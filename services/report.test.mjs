@@ -5,7 +5,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
+  AFTER_MS,
   buildReport,
+  createReportScheduler,
+  makeReportPublisher,
   findGaps,
   hashReport,
   publishReport,
@@ -153,6 +156,91 @@ test("publishReport writes the file whose hash it returns (no chain without a wa
     assert.equal(result.tx, null);
     assert.equal(hashReport(await readFile(result.file)), result.hash);
     assert.match(path.basename(result.file), /^outage-1-part-1\.json$/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("part 1 says not recovered yet; part 2 says whether the service came back", async () => {
+  const { input } = await sampleInput();
+  assert.equal((await buildReport(input)).recovered, false);
+  assert.equal((await buildReport({ ...input, part: 2 })).recovered, true);
+  const noRecovery = input.chainEvents.filter((e) => e.type !== "RecoveryConfirmed");
+  assert.equal((await buildReport({ ...input, part: 2, chainEvents: noRecovery })).recovered, false);
+});
+
+test("scheduler: part 1 at once, part 2 five minutes after the payout, each once", async () => {
+  const calls = [];
+  const timers = [];
+  const scheduler = createReportScheduler({
+    publish: async (job) => {
+      calls.push(job);
+      return { hash: "0xabc", tx: null };
+    },
+    log: () => {},
+    now: () => PAID + 10_000,
+    setTimer: (fn, ms) => timers.push({ fn, ms }),
+  });
+  await scheduler.onPayoutDone(1n, PAID);
+  await scheduler.onPayoutDone(1n, PAID); // seen again on the next poll
+  assert.deepEqual(calls, [{ outageId: 1, part: 1, payoutDoneAt: PAID }]);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, AFTER_MS - 10_000);
+  await timers[0].fn();
+  assert.deepEqual(calls.at(-1), { outageId: 1, part: 2, payoutDoneAt: PAID });
+});
+
+test("scheduler: a failing publish is logged, never thrown", async () => {
+  const lines = [];
+  const scheduler = createReportScheduler({
+    publish: async () => {
+      throw new Error("rpc down");
+    },
+    log: (l) => lines.push(l),
+    setTimer: () => {},
+  });
+  assert.equal(await scheduler.onPayoutDone(2, PAID), null);
+  assert.match(lines[0], /report 2:1 not published: rpc down/);
+});
+
+function fakeChain(events) {
+  return {
+    async getContractEvents({ args }) {
+      return events
+        .filter((e) => e.args.outageId === args.outageId)
+        .map((e, i) => ({ ...e, logIndex: i, transactionHash: `0x0${i}` }));
+    },
+    async getBlock({ blockNumber }) {
+      return { timestamp: BigInt(OPENED / 1000) + blockNumber - 10n };
+    },
+  };
+}
+
+test("publisher: reads the chain and the server's stores when the part is due", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "report-"));
+  try {
+    const w1 = privateKeyToAccount(generatePrivateKey());
+    const publicClient = fakeChain([
+      { eventName: "OutageOpened", blockNumber: 10n, args: { outageId: 1n, watcher: w1.address, customerCount: 1n } },
+      { eventName: "Paid", blockNumber: 12n, args: { outageId: 1n, customer: CUSTOMER, amount: 1n } },
+      { eventName: "OutageOpened", blockNumber: 30n, args: { outageId: 2n, watcher: w1.address, customerCount: 0n } },
+    ]);
+    const publish = makeReportPublisher({
+      env: "rehearsal",
+      deployment: { chainId: 10143, uptimeBond: "0x0000000000000000000000000000000000000b0d", block: 1 },
+      publicClient,
+      dir,
+      getWatcherLogs: async () => [await signedBatch(w1, checks(OPENED - 1000, OPENED + 2000))],
+      getNames: async () => ({ [CUSTOMER]: "Mavi Fincan 12" }),
+      now: () => PAID + 1,
+    });
+    const result = await publish({ outageId: 1, part: 1, payoutDoneAt: PAID });
+    const report = JSON.parse(await readFile(result.file, "utf8"));
+    assert.equal(report.outageId, 1);
+    assert.equal(report.window.from, OPENED - 300_000);
+    assert.deepEqual(report.chain.map((e) => [e.type, e.customer]), [["OutageOpened", undefined], ["Paid", "Mavi Fincan 12"]]);
+    assert.equal(report.watchers[0].checks, 4);
+    await assert.rejects(publish({ outageId: 3, part: 1, payoutDoneAt: PAID }), /not opened on chain/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

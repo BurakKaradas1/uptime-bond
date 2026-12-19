@@ -89,6 +89,12 @@ function render(report, config) {
   $("window").textContent =
     `${time(report.window.from)} – ${time(report.window.to)} arası · ${report.env === "stage" ? "sahne" : "prova"}`;
   $("note").textContent = report.note ?? "";
+  if (report.part === 2 && typeof report.recovered === "boolean") {
+    const r = $("recovery");
+    r.dataset.recovered = String(report.recovered);
+    r.textContent = report.recovered ? "Servis bu sürede düzeldi." : "Servis bu parçanın sonunda hâlâ düzelmemişti.";
+    r.hidden = false;
+  }
 
   const wBody = $("watchers").querySelector("tbody");
   if (report.watchers?.length) {

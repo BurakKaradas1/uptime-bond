@@ -147,6 +147,8 @@ export async function buildReport({
     rejectedBatches,
     missingWatchers: watchers.length === 0 ? "kayıt yok" : null,
     chain,
+    // Part 2 says whether the service came back by the end of the window ("düzelmedi" otherwise).
+    recovered: chainEvents.some((e) => e.type === "RecoveryConfirmed" && e.at <= window.to),
     company: companyLog ? { label: "firma beyanı", log: companyLog.filter((l) => inWindow(l.at)) } : null,
   };
 }
@@ -210,6 +212,94 @@ export async function publishReport({ report, dir, walletClient, publicClient, r
   return { file, hash, tx };
 }
 
+/**
+ * Builds and publishes one part from live sources. The server passes its own clients and stores;
+ * every source is read when the part is due, so part 2 sees the five minutes after the payout.
+ *   getWatcherLogs(): POST /watcher-log bodies the server kept (SPEC.md)
+ *   getNames(): { address: cafeName } for customers
+ *   getCompanyLog(): optional [{ at, text }]
+ */
+export function makeReportPublisher({
+  env,
+  deployment,
+  publicClient,
+  walletClient = null,
+  reportLog = null,
+  dir,
+  getWatcherLogs = async () => [],
+  getNames = async () => ({}),
+  getCompanyLog = async () => null,
+  now = Date.now,
+}) {
+  return async ({ outageId, part, payoutDoneAt }) => {
+    const chainEvents = await fetchChainEvents({
+      publicClient,
+      uptimeBond: deployment.uptimeBond,
+      fromBlock: deployment.block,
+      outageId,
+    });
+    const opened = chainEvents.find((e) => e.type === "OutageOpened");
+    if (!opened) throw new Error(`outage ${outageId} was not opened on chain`);
+    const report = await buildReport({
+      env,
+      chainId: deployment.chainId,
+      uptimeBond: deployment.uptimeBond,
+      outageId,
+      part,
+      openedAt: opened.at,
+      payoutDoneAt,
+      generatedAt: now(),
+      watcherLogs: await getWatcherLogs(),
+      chainEvents,
+      companyLog: await getCompanyLog(),
+      names: await getNames(),
+    });
+    return publishReport({ report, dir, walletClient, publicClient, reportLog });
+  };
+}
+
+/**
+ * Publishes part 1 as soon as the payout ends and part 2 AFTER_MS later. The server calls
+ * onPayoutDone(outageId, payoutDoneAt) once it sees the last payment. Each part is tried once per outage;
+ * a failure is logged and never thrown, so reporting cannot stop payouts or screens.
+ */
+export function createReportScheduler({
+  publish,
+  log = console.log,
+  now = Date.now,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+}) {
+  const started = new Set();
+  const results = new Map();
+
+  async function run(outageId, part, payoutDoneAt) {
+    const key = `${outageId}:${part}`;
+    if (started.has(key)) return results.get(key);
+    started.add(key);
+    try {
+      const result = await publish({ outageId, part, payoutDoneAt });
+      log(`report ${key} published: ${result.hash}${result.tx ? ` (${result.tx})` : ""}`);
+      results.set(key, result);
+    } catch (error) {
+      // AlreadyPublished after a restart means the chain already holds this part: nothing to redo.
+      log(`report ${key} not published: ${error.shortMessage ?? error.message}`);
+      results.set(key, null);
+    }
+    return results.get(key);
+  }
+
+  function onPayoutDone(outageId, payoutDoneAt) {
+    const id = Number(outageId);
+    if (started.has(`${id}:1`)) return;
+    const first = run(id, 1, payoutDoneAt);
+    const delay = Math.max(0, payoutDoneAt + AFTER_MS - now());
+    setTimer(() => run(id, 2, payoutDoneAt), delay);
+    return first;
+  }
+
+  return { onPayoutDone, run, results };
+}
+
 /** Reads watcher log batches saved as JSON files (one POST /watcher-log body, or an array of them, per file). */
 export async function readWatcherLogs(dir) {
   let files;
@@ -253,32 +343,24 @@ async function main() {
   const outageId = Number(values.outage);
   const part = Number(values.part);
   const payoutDoneAt = Number(values["paid-at"]);
-  if (!(outageId > 0) || !(payoutDoneAt > 0)) throw new Error("Give --outage, --part and --paid-at (ms).");
+  if (!(outageId > 0) || !(payoutDoneAt > 0) || ![1, 2].includes(part)) throw new Error("Give --outage, --part 1|2 and --paid-at (ms).");
 
   const publicClient = createPublicClient({ transport: http(process.env.RPC_URL) });
-  const chainEvents = await fetchChainEvents({ publicClient, uptimeBond: d.uptimeBond, fromBlock: d.block, outageId });
-  const opened = chainEvents.find((e) => e.type === "OutageOpened");
-  if (!opened) throw new Error(`Outage ${outageId} was not opened on chain`);
-
-  const report = await buildReport({
-    env,
-    chainId: d.chainId,
-    uptimeBond: d.uptimeBond,
-    outageId,
-    part,
-    openedAt: opened.at,
-    payoutDoneAt,
-    generatedAt: Date.now(),
-    watcherLogs: await readWatcherLogs(values.logs),
-    chainEvents,
-  });
-
   const key = process.env.PRIVATE_KEY;
   const reportLog = process.env.REPORT_LOG;
   const walletClient = key && reportLog
     ? createWalletClient({ account: privateKeyToAccount(key), transport: http(process.env.RPC_URL) })
     : null;
-  const result = await publishReport({ report, dir: path.join(values.out, env), walletClient, publicClient, reportLog });
+  const publish = makeReportPublisher({
+    env,
+    deployment: d,
+    publicClient,
+    walletClient,
+    reportLog,
+    dir: path.join(values.out, env),
+    getWatcherLogs: () => readWatcherLogs(values.logs),
+  });
+  const result = await publish({ outageId, part, payoutDoneAt });
   console.log(`report: ${result.file}\nsha256: ${result.hash}\ntx: ${result.tx ?? "not published (no PRIVATE_KEY/REPORT_LOG)"}`);
 }
 

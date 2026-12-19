@@ -23,7 +23,8 @@
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { font-size:13px; color:var(--muted); font-weight:600; }
   td.mono, .mono { font-family:ui-monospace,monospace; font-size:13px; overflow-wrap:anywhere; }
-  .gap { color:var(--red); font-weight:600; }
+  .gap, #recovery[data-recovered=false] { color:var(--red); font-weight:600; }
+  #recovery { margin-top:6px; font-weight:600; }
   .tag { display:inline-block; padding:1px 8px; border-radius:99px; background:#f1e7d3; font-size:13px; font-weight:600; }
   a { color:var(--green); }
 </style>
@@ -33,6 +34,7 @@
   <p class="brand">Kesinti Kefili</p>
   <h1 id="title">Kesinti raporu</h1>
   <p id="window" class="muted"></p>
+  <p id="recovery" hidden></p>
   <div id="verdict" data-state="wait">Rapor yükleniyor</div>
   <p id="note" class="muted"></p>
 
