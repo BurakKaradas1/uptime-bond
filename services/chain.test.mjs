@@ -236,6 +236,23 @@ test("closes an outage only after its voting time is over", async () => {
   assert.deepEqual(contract.sent, [["closeExpired", 1]]);
 });
 
+test("registrations wait while an outage is open or unpaid", async () => {
+  const contract = fakeContract();
+  contract.customers.push(addr(50));
+  contract.open();
+  const registry = registryWith(2);
+  const w = worker(contract, registry);
+  await w.tick();
+  assert.equal(count(contract, "registerBatch"), 0);
+  contract.decide();
+  contract.fail.payBatch = [new Error("rpc down")];
+  await w.tick();
+  assert.equal(count(contract, "registerBatch"), 0);
+  await w.tick();
+  assert.deepEqual(contract.sent.map(([name]) => name), ["payBatch", "registerBatch"]);
+  assert.equal(registry.waiting().length, 0);
+});
+
 test("a payment problem does not stop registrations and is logged once", async () => {
   const contract = fakeContract();
   contract.fail.nextOutageId = [new Error("rpc down"), new Error("rpc down")];

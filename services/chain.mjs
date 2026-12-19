@@ -25,6 +25,7 @@ export const reasonOf = (error) => error.reason ?? error.shortMessage ?? error.m
  */
 export function createSettler({ contract, onPayoutDone, now = Date.now, log = console.log }) {
   let from = 1n; // every outage before this one is finished
+  let busy = false; // an outage is being voted on or paid
 
   async function payoutDone(id) {
     try {
@@ -38,7 +39,10 @@ export function createSettler({ contract, onPayoutDone, now = Date.now, log = co
   async function settleOne(id) {
     let outage = await contract.getOutage(id);
     if (Number(outage.status) === Status.Open) {
-      if (now() / 1000 < Number(outage.openedAt) + VOTE_WINDOW_S) return false;
+      if (now() / 1000 < Number(outage.openedAt) + VOTE_WINDOW_S) {
+        busy = true;
+        return false;
+      }
       try {
         const { hash } = await contract.closeExpired(id);
         log(`outage ${id} expired, closed: ${hash}`);
@@ -50,25 +54,31 @@ export function createSettler({ contract, onPayoutDone, now = Date.now, log = co
       }
     }
     if (Number(outage.status) !== Status.Down) return true;
+    const before = busy;
+    busy ||= outage.nextIndex < outage.customerCount; // stays true when a payment fails below
     while (outage.nextIndex < outage.customerCount) {
       const { hash, block } = await contract.payBatch(id, BigInt(PAY_BATCH));
       outage = await contract.getOutage(id, block);
       log(`outage ${id}: ${outage.nextIndex}/${outage.customerCount} payments processed: ${hash}`);
     }
+    busy = before;
     payoutDone(id);
     return true;
   }
 
   /** One pass over the unfinished outages. Returns true when all of them are finished. */
-  return async function settle() {
+  async function settle() {
     const next = await contract.nextOutageId();
+    busy = false;
     let allDone = true;
     for (let id = from; id < next; id++) {
       if (!(await settleOne(id))) allDone = false;
       else if (allDone) from = id + 1n;
     }
     return allDone;
-  };
+  }
+  settle.busy = () => busy;
+  return settle;
 }
 
 /**
@@ -108,12 +118,15 @@ export function createRegistrar({ contract, registry, log = console.log }) {
   };
 }
 
-/** The server's loop. One step at a time; payments go first. A failed step is tried again on the next round. */
-export function createWorker({ contract, registry, onPayoutDone, now, log = console.log, intervalMs = 1000 }) {
-  const steps = {
-    payment: createSettler({ contract, onPayoutDone, now, log }),
-    registration: createRegistrar({ contract, registry, log }),
-  };
+/**
+ * The server's loop. One step at a time; payments go first. A failed step is tried again on the next round.
+ * While an outage is open or being paid, registrations wait: a payment would have to queue behind them,
+ * and people who join now are not part of that outage anyway.
+ */
+export function createWorker({ contract, registry, onPayoutDone, now, log = console.log, intervalMs = 1000, busyIntervalMs = 500 }) {
+  const settle = createSettler({ contract, onPayoutDone, now, log });
+  const register = createRegistrar({ contract, registry, log });
+  const steps = { payment: settle, registration: async () => { if (!settle.busy()) await register(); } };
   const lastError = {};
   let stopped = false;
 
