@@ -2,7 +2,7 @@
 // Progress is always read from the contract, never remembered here, so a restart simply continues.
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createPublicClient, createWalletClient, http, parseAbi, BaseError } from "viem";
+import { createPublicClient, createWalletClient, http, parseAbi, BaseError, TransactionNotFoundError } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { monadTestnet } from "viem/chains";
 
@@ -194,7 +194,10 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
   const read = (functionName, args = [], blockNumber) => publicClient.readContract({ address, abi: ABI, functionName, args, blockNumber });
 
   let nextNonce = 0;
-  let last = null; // nonce and fees of the last transaction that was sent, or refused because of its fee
+  let last = null; // nonce, fees and hash of the last transaction that was sent, or refused because of its fee
+
+  // A failed read only means "cannot tell", so it counts as still waiting.
+  const stillWaiting = (hash) => publicClient.getTransaction({ hash }).then(() => true, (error) => !(error instanceof TransactionNotFoundError));
 
   async function feesFor(nonce) {
     const { maxFeePerGas, maxPriorityFeePerGas } = await publicClient.estimateFeesPerGas();
@@ -206,7 +209,13 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
     // Every resend raises the fee again, so a transaction that is never mined would make it grow without end.
     // Past the cap we stop replacing and wait: the waiting one is mined, or the normal fee rises to meet it.
     if (raised.maxFeePerGas > maxFeePerGas * MAX_FEE_FACTOR) {
-      throw new Error(`transaction ${nonce} is still waiting; replacing it would cost more than ${MAX_FEE_FACTOR}x the normal fee`);
+      if (last.hash && (await stillWaiting(last.hash))) {
+        throw new Error(`transaction ${nonce} is still waiting; replacing it would cost more than ${MAX_FEE_FACTOR}x the normal fee`);
+      }
+      // The node dropped it (or we never knew its hash): nothing may hold this nonce any more, so start again
+      // from the normal fee. If the node still holds one, it refuses and the fee is raised again, up to the cap.
+      last = null;
+      return { maxFeePerGas, maxPriorityFeePerGas };
     }
     return raised;
   }
@@ -242,11 +251,12 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
       try {
         // writeContract also checks that the RPC is on the right chain before it signs.
         const hash = await walletClient.writeContract({ ...request, nonce, ...fees });
-        last = { nonce, ...fees };
+        last = { nonce, hash, ...fees };
         return { hash, nonce, replacing };
       } catch (error) {
         if (!isFeeRefusal(error)) throw error;
-        last = { nonce, ...fees };
+        // The node still holds the one sent before, so keep its hash.
+        last = { nonce, hash: last?.nonce === nonce ? last.hash : undefined, ...fees };
         replacing = true;
         if (attempt >= REPLACE_TRIES) throw error;
       }
