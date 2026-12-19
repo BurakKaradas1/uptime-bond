@@ -38,6 +38,19 @@ export function reportWindow(part, { openedAt, payoutDoneAt }) {
   throw new Error("part must be 1 or 2");
 }
 
+/**
+ * When the payout of a "down" outage ended, read from its chain events: the last Paid or PaymentFailed,
+ * or the decision itself when there was nobody (or no money) to pay. null while payments are still due.
+ */
+export function payoutDoneAtFrom(chainEvents) {
+  const decided = chainEvents.find((e) => e.type === "OutageDecided" && e.args?.isDown);
+  if (!decided) return null;
+  const due = BigInt(decided.args.amountEach ?? 0n) === 0n ? 0 : Number(decided.args.customerCount ?? 0);
+  const payments = chainEvents.filter((e) => e.type === "Paid" || e.type === "PaymentFailed");
+  if (payments.length < due) return null;
+  return due === 0 ? decided.at : Math.max(...payments.map((e) => e.at));
+}
+
 /** The signed text of a watcher log, as in SPEC.md: JSON.stringify of the checks array. */
 export const watcherLogMessage = (checks) => JSON.stringify(checks);
 
@@ -240,6 +253,8 @@ export function makeReportPublisher({
     });
     const opened = chainEvents.find((e) => e.type === "OutageOpened");
     if (!opened) throw new Error(`outage ${outageId} was not opened on chain`);
+    payoutDoneAt ??= payoutDoneAtFrom(chainEvents);
+    if (payoutDoneAt == null) throw new Error(`outage ${outageId} has no finished payout on chain yet`);
     const report = await buildReport({
       env,
       chainId: deployment.chainId,
@@ -254,13 +269,15 @@ export function makeReportPublisher({
       companyLog: await getCompanyLog(),
       names: await getNames(),
     });
-    return publishReport({ report, dir, walletClient, publicClient, reportLog });
+    const result = await publishReport({ report, dir, walletClient, publicClient, reportLog });
+    return { ...result, payoutDoneAt };
   };
 }
 
 /**
  * Publishes part 1 as soon as the payout ends and part 2 AFTER_MS later. The server calls
- * onPayoutDone(outageId, payoutDoneAt) once it sees the last payment. Each part is tried once per outage;
+ * onPayoutDone(outageId) once it has carried the payout to the end; the payout time is read from the chain
+ * (pass payoutDoneAt only to override it). Calling it again for the same outage does nothing. Each part is tried once per outage;
  * a failure is logged and never thrown, so reporting cannot stop payouts or screens.
  */
 export function createReportScheduler({
@@ -288,12 +305,12 @@ export function createReportScheduler({
     return results.get(key);
   }
 
-  function onPayoutDone(outageId, payoutDoneAt) {
+  async function onPayoutDone(outageId, payoutDoneAt) {
     const id = Number(outageId);
-    if (started.has(`${id}:1`)) return;
-    const first = run(id, 1, payoutDoneAt);
-    const delay = Math.max(0, payoutDoneAt + AFTER_MS - now());
-    setTimer(() => run(id, 2, payoutDoneAt), delay);
+    if (started.has(`${id}:1`)) return results.get(`${id}:1`);
+    const first = await run(id, 1, payoutDoneAt);
+    const at = payoutDoneAt ?? first?.payoutDoneAt ?? now();
+    setTimer(() => run(id, 2, at), Math.max(0, at + AFTER_MS - now()));
     return first;
   }
 
@@ -317,7 +334,7 @@ export async function readWatcherLogs(dir) {
 }
 
 // Command line, for rehearsals until the server schedules reports itself:
-//   BOND_ENV=rehearsal RPC_URL=... node services/report.mjs --outage 1 --part 1 --paid-at <ms> [--logs data/watcher-logs]
+//   BOND_ENV=rehearsal RPC_URL=... node services/report.mjs --outage 1 --part 1 [--logs data/watcher-logs]
 // Publishing on chain needs PRIVATE_KEY (the ReportLog publisher) and REPORT_LOG in the environment;
 // without them only the file is written.
 async function main() {
@@ -342,8 +359,8 @@ async function main() {
 
   const outageId = Number(values.outage);
   const part = Number(values.part);
-  const payoutDoneAt = Number(values["paid-at"]);
-  if (!(outageId > 0) || !(payoutDoneAt > 0) || ![1, 2].includes(part)) throw new Error("Give --outage, --part 1|2 and --paid-at (ms).");
+  const payoutDoneAt = values["paid-at"] ? Number(values["paid-at"]) : undefined;
+  if (!(outageId > 0) || ![1, 2].includes(part)) throw new Error("Give --outage and --part 1|2 (--paid-at <ms> is optional).");
 
   const publicClient = createPublicClient({ transport: http(process.env.RPC_URL) });
   const key = process.env.PRIVATE_KEY;

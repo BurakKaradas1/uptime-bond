@@ -9,6 +9,7 @@ import {
   buildReport,
   createReportScheduler,
   makeReportPublisher,
+  payoutDoneAtFrom,
   findGaps,
   hashReport,
   publishReport,
@@ -241,6 +242,55 @@ test("publisher: reads the chain and the server's stores when the part is due", 
     assert.deepEqual(report.chain.map((e) => [e.type, e.customer]), [["OutageOpened", undefined], ["Paid", "Mavi Fincan 12"]]);
     assert.equal(report.watchers[0].checks, 4);
     await assert.rejects(publish({ outageId: 3, part: 1, payoutDoneAt: PAID }), /not opened on chain/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("payout end time comes from the chain: last payment, or the decision when nobody is paid", () => {
+  const decided = (customerCount, amountEach) => ({ type: "OutageDecided", at: OPENED + 3000, args: { isDown: true, customerCount, amountEach } });
+  const paid = (at) => ({ type: "Paid", at, args: {} });
+  assert.equal(payoutDoneAtFrom([decided(2n, 1n), paid(OPENED + 5000), { type: "PaymentFailed", at: OPENED + 6000, args: {} }]), OPENED + 6000);
+  assert.equal(payoutDoneAtFrom([decided(2n, 1n), paid(OPENED + 5000)]), null); // one still due
+  assert.equal(payoutDoneAtFrom([decided(0n, 0n)]), OPENED + 3000); // nobody registered
+  assert.equal(payoutDoneAtFrom([decided(5n, 0n)]), OPENED + 3000); // no money
+  assert.equal(payoutDoneAtFrom([{ type: "OutageDecided", at: 1, args: { isDown: false } }]), null);
+});
+
+test("scheduler: given only the outage, part 2 follows the payout time the publisher read", async () => {
+  const timers = [];
+  const scheduler = createReportScheduler({
+    publish: async () => ({ hash: "0x1", tx: null, payoutDoneAt: PAID }),
+    log: () => {},
+    now: () => PAID + 60_000,
+    setTimer: (fn, ms) => timers.push(ms),
+  });
+  await scheduler.onPayoutDone(4n);
+  assert.deepEqual(timers, [AFTER_MS - 60_000]);
+});
+
+test("publisher: works out the payout time itself and refuses an unfinished payout", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "report-"));
+  try {
+    const w = "0x0000000000000000000000000000000000000001";
+    const events = [
+      { eventName: "OutageOpened", blockNumber: 10n, args: { outageId: 1n, watcher: w, customerCount: 1n } },
+      { eventName: "OutageDecided", blockNumber: 11n, args: { outageId: 1n, isDown: true, customerCount: 1n, amountEach: 5n } },
+      { eventName: "Paid", blockNumber: 14n, args: { outageId: 1n, customer: CUSTOMER, amount: 5n } },
+      { eventName: "OutageOpened", blockNumber: 30n, args: { outageId: 2n, watcher: w, customerCount: 1n } },
+      { eventName: "OutageDecided", blockNumber: 31n, args: { outageId: 2n, isDown: true, customerCount: 1n, amountEach: 5n } },
+    ];
+    const publish = makeReportPublisher({
+      env: "stage",
+      deployment: { chainId: 10143, uptimeBond: "0x0000000000000000000000000000000000000b0d", block: 1 },
+      publicClient: fakeChain(events),
+      dir,
+    });
+    const result = await publish({ outageId: 1, part: 1 });
+    assert.equal(result.payoutDoneAt, OPENED + 4000); // block 14 is 4 s after block 10
+    const report = JSON.parse(await readFile(result.file, "utf8"));
+    assert.equal(report.window.to, OPENED + 4000);
+    await assert.rejects(publish({ outageId: 2, part: 1 }), /no finished payout/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
