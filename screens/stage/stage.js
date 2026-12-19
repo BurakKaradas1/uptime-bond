@@ -59,11 +59,14 @@ function renderGuarantee(state) {
 
 function renderOutage(state) {
   const o = state?.outage ?? null;
+  // Before any outage the payout area is empty, so a large QR takes its place.
+  document.body.dataset.outage = o ? "yes" : "none";
   setText("outage-id", o ? `kesinti #${o.id}` : "", { missing: "" });
 
   $("watchers").querySelectorAll("li").forEach((li, i) => {
     const vote = o?.votes?.find((v) => v.watcher === i + 1);
-    let kind = "none", text = state ? "Kontrol ediyor" : "veri yok";
+    // Only a known service state means the watchers are actually checking.
+    let kind = "none", text = state && state.service !== "unknown" ? "Kontrol ediyor" : "veri yok";
     if (vote) [kind, text] = vote.isDown ? ["down", "Çöktü"] : ["up", "Çalışıyor"];
     else if (o?.status === "open") [kind, text] = ["wait", "Bekleniyor"];
     else if (o) [kind, text] = ["none", "Oy vermedi"];
@@ -125,6 +128,12 @@ function renderFeed(state) {
     if (!feed.length) list.innerHTML = `<li class="empty">${state ? "Henüz hareket yok" : "veri yok"}</li>`;
     if (state) lastSeq = feed.reduce((m, f) => Math.max(m, f.seq), 0);
     return;
+  }
+  // A restarted server counts seq from 1 again: start over instead of waiting for the old number.
+  if (feed.length && feed.reduce((m, f) => Math.max(m, f.seq), 0) < lastSeq) {
+    queue.length = 0;
+    lastSeq = -1;
+    return renderFeed(state);
   }
   for (const f of feed) if (f.seq > lastSeq) { queue.push(f); lastSeq = f.seq; }
 }
