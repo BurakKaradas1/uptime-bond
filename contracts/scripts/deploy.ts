@@ -42,6 +42,7 @@ async function main() {
   console.log(`  payout ${mon(payoutEach)} each, slash ${mon(slashAmount)}`);
 
   const { address, receipt } = await deployArtifact("UptimeBond", args);
+  // A whole new record: an old witnessLog is dropped, since outage numbers restart at 1 in the new contract.
   writeDeployment(env, { chainId, uptimeBond: address, block: Number(receipt.blockNumber) });
   console.log(`Deployed: ${link("address", address)} (block ${receipt.blockNumber})`);
   console.log(`${file}: ${env} ${existing ? "replaced" : "recorded"}`);
