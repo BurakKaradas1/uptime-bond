@@ -26,11 +26,13 @@ export const samples = {
     ...base,
     service: "down",
     outage: { id: 1, status: "open", votes: votes.slice(0, 1), customers: 45, paid: 0, amountEach: "0.01", detectMs: null, payoutMs: null },
+    witness: { outageId: 1, total: 31, failed: 29 },
   },
   paying: {
     ...base,
     service: "down",
     outage: { id: 1, status: "down", votes, customers: 45, paid: 30, amountEach: "0.01", detectMs: 3200, payoutMs: null },
+    witness: { outageId: 1, total: 40, failed: 37 },
     feed: [...base.feed, ...paidFeed],
   },
   paid: {

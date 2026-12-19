@@ -1,6 +1,7 @@
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { registrationMessage } from "./message.js";
 import { cafeLook, phoneMode, shortHash } from "./cafe.js";
+import { outageToWitness, witnessKey, witnessMessage } from "./witness.js";
 
 const KEY = "uptime-bond-key";
 const SEEN_PAYMENT = "uptime-bond-seen-payment"; // only remembers which payment was already celebrated
@@ -197,15 +198,8 @@ async function order() {
   result.textContent = "Sipariş gönderiliyor…";
   const orderId = crypto.randomUUID();
   try {
-    const { orders } = await getConfig();
-    const res = await fetch(`${orders}/orders`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ orderId, cafe: me.name, item: $("item").value }),
-      signal: AbortSignal.timeout?.(5000),
-    });
-    const data = await res.json().catch(() => null);
-    if (res.ok && data?.orderId === orderId && data.status === "accepted") {
+    const { res, ok } = await postOrder(orderId, $("item").value);
+    if (ok) {
       result.className = "ok";
       result.textContent = "Siparişin alındı. Perdeye bak!";
     } else {
@@ -220,6 +214,75 @@ async function order() {
   } finally {
     ordering = false;
     renderOrderButton();
+  }
+}
+
+// ---- Hall witness (#11) ----
+// When an outage opens, the phone tries one order by itself and signs what happened. Evidence only:
+// it changes nothing about the decision or the payment, and any error here is ignored.
+
+const WITNESS_DONE = "uptime-bond-witness"; // the last outage this phone has witnessed
+let witnessing = false;
+
+async function postOrder(orderId, item) {
+  const { orders } = await getConfig();
+  if (!orders) throw new Error("no orders server");
+  const res = await fetch(`${orders}/orders`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ orderId, cafe: me.name, item }),
+    signal: AbortSignal.timeout?.(5000),
+  });
+  const data = await res.json().catch(() => null);
+  return { res, ok: res.ok && data?.orderId === orderId && data.status === "accepted" };
+}
+
+async function witness() {
+  let done = null;
+  try { done = localStorage.getItem(WITNESS_DONE); } catch { /* storage blocked */ }
+  const outageId = outageToWitness(state, done);
+  // Without a menu there is no real order to try, so nothing is claimed.
+  if (outageId == null || witnessing || !me || !menu) return;
+  let account = null;
+  try { account = loadAccount(); } catch { /* storage blocked */ }
+  if (!account) return;
+  witnessing = true;
+  const key = witnessKey(state, outageId);
+  try {
+    // One order per outage, whatever happens next: a lost answer never makes the phone order again.
+    try { localStorage.setItem(WITNESS_DONE, key); } catch { return; /* cannot remember it: do not try */ }
+    const orderId = crypto.randomUUID();
+    let ok = false;
+    try { ok = (await postOrder(orderId, menu[0].id)).ok; } catch { ok = false; }
+    const signature = await account.signMessage({ message: witnessMessage({ outageId, orderId, ok }) });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const { status } = await call("/witness", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ address: account.address, outageId, orderId, ok, signature }),
+        });
+        // Accepted, or refused for good (late, off, not registered): either way, do not try again.
+        if (status === 200 || (status >= 400 && status < 500 && status !== 429)) {
+          if (status === 200) {
+            // The note is made here so the page markup in docs/ stays as it is.
+            let note = $("witness");
+            if (!note) {
+              note = Object.assign(document.createElement("p"), { id: "witness", className: "note" });
+              note.setAttribute("aria-live", "polite");
+              $("order-result").after(note);
+            }
+            note.textContent = ok
+              ? "Telefonun tanık oldu: deneme siparişi geçti."
+              : "Telefonun tanık oldu: deneme siparişi geçmedi. Sonucu imzaladın.";
+          }
+          return;
+        }
+      } catch { /* server unreachable: try again */ }
+      await wait(2000 + Math.random() * 2000);
+    }
+  } catch { /* evidence only: never in the way */ } finally {
+    witnessing = false;
   }
 }
 
@@ -238,6 +301,7 @@ async function pollState() {
         state = null;
       }
       render();
+      witness();
     }
     await wait(2000);
   }
