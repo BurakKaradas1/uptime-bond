@@ -173,6 +173,7 @@ export function createChainReader({ source, file, firstBlock, nameOf, feed, cont
   let savedNext = next;
   let watchers = null;
   let view = null;
+  let current = null; // { id, openedAt } of the last outage, whatever its status, for the hall witness
   const times = new Map();
 
   const save = (nextBlock, all) => {
@@ -258,11 +259,13 @@ export function createChainReader({ source, file, firstBlock, nameOf, feed, cont
   return {
     watchers: () => watchers,
     view: () => view,
+    current: () => current,
     async tick() {
       watchers ??= await source.watchers();
       const head = await source.head();
       await scan(head);
       const { bond, lockUntil, id, outage } = await source.read(head);
+      current = outage ? { id, openedAt: Number(outage.openedAt) } : null;
       const amount = formatEther(bond);
       view = {
         bond: { amount: amount.includes(".") ? amount : `${amount}.0`, lockUntil: Number(lockUntil) },
@@ -344,7 +347,11 @@ export function connectSource({ rpcUrl, address }) {
 // ----------------------------------------------------------------- State
 
 /** Everything the server needs. `run` keeps it up to date; `snapshot` is the GET /state answer. */
-export function createState({ env, registry, source, firstBlock, eventsFile, logDir, controlFile, ordersUrl, now = Date.now, log = console.log }) {
+/**
+ * witness: optional, from createWitness() (#11). Its result count goes into /state.witness, POST /witness reaches
+ * it through acceptWitness, and the phones' witness orders stay off the stage feed like the watchers' test orders.
+ */
+export function createState({ env, registry, source, firstBlock, eventsFile, logDir, controlFile, ordersUrl, witness = null, now = Date.now, log = console.log }) {
   const feed = createFeed();
   const controlEvents = () => readControlEvents(controlFile);
   const chain = createChainReader({
@@ -358,7 +365,7 @@ export function createState({ env, registry, source, firstBlock, eventsFile, log
   };
   const filter = createOrderFilter({
     now,
-    show: (o) => { if (registered(o.cafe)) feed.push({ type: "order", name: o.cafe, at: o.at }); },
+    show: (o) => { if (registered(o.cafe) && !witness?.isWitnessOrder(o)) feed.push({ type: "order", name: o.cafe, at: o.at }); },
   });
   const orders = createOrdersReader({ url: ordersUrl, filter, controlEvents });
 
@@ -384,14 +391,19 @@ export function createState({ env, registry, source, firstBlock, eventsFile, log
     joined: (customer) => feed.push({ type: "joined", name: customer.name, at: now() }),
     paymentOf: chain.paymentOf,
     acceptLog: createWatcherLog({ dir: logDir, getWatchers: chain.watchers, onChecks: filter.addChecks, now }),
-    snapshot: () => ({
-      env,
-      service: orders.service(),
-      bond: chain.view()?.bond ?? null,
-      registered: { count: registry.count(), onchain: registry.count() - registry.waiting().length, capacity: registry.capacity },
-      outage: chain.view()?.outage ?? null,
-      feed: feed.items,
-    }),
+    acceptWitness: (body) => (witness ? witness.accept(body, chain.current()) : { status: 404, data: { error: "off" } }),
+    snapshot: () => {
+      witness?.observe(chain.current());
+      return {
+        env,
+        service: orders.service(),
+        bond: chain.view()?.bond ?? null,
+        registered: { count: registry.count(), onchain: registry.count() - registry.waiting().length, capacity: registry.capacity },
+        outage: chain.view()?.outage ?? null,
+        feed: feed.items,
+        ...(witness ? { witness: witness.summary(chain.current()) } : {}),
+      };
+    },
     run() {
       // Three calls per round. The public RPC is shared with the payments and refuses busy callers.
       loop("reading the chain", chain.tick, 2000);

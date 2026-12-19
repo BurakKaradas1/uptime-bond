@@ -31,6 +31,8 @@ export function openRegistry(file, capacity) {
   return {
     capacity,
     count: () => customers.length,
+    /** { address: cafeName } of everyone, for the outage report. */
+    names: () => Object.fromEntries(customers.map((c) => [c.address, c.name])),
     find: (address) => byAddress.get(address.toLowerCase()),
     add(address) {
       const key = address.toLowerCase();

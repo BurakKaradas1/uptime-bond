@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { keccak256, parseTransaction } from "viem";
+import { keccak256, parseAbi, parseTransaction } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import { connectContract, createWorker, readSettings, Status } from "./chain.mjs";
 import { payAll } from "./pay.mjs";
@@ -541,4 +541,25 @@ test("refuses to start without complete settings and never shows the key", () =>
   assert.throws(() => readSettings({ ...env, BOND_ENV: "rehearsal" }, deployments), /no rehearsal contract/);
   assert.throws(() => readSettings({ ...env, RPC_URL: "" }, deployments), /RPC_URL/);
   assert.throws(() => readSettings({ ...env, PRIVATE_KEY: "secret-value" }, deployments), (e) => /PRIVATE_KEY/.test(e.message) && !e.message.includes("secret-value"));
+});
+
+test("other contracts (ReportLog, WitnessLog) are written through the same queue and nonces", async (t) => {
+  const node = await fakeNode(t);
+  const contract = node.connect(generatePrivateKey());
+  const other = addr(42);
+  const abi = parseAbi(["function publish(address bond, uint256 outageId, uint8 part, bytes32 hash)"]);
+  const [, hash] = await Promise.all([
+    contract.payBatch(1n, 25n),
+    contract.writeContract({ address: other, abi, functionName: "publish", args: [addr(9), 1n, 1, `0x${"ab".repeat(32)}`] }),
+  ]);
+  assert.deepEqual(node.mined.map((tx) => tx.nonce), [0, 1]);
+  assert.equal(node.mined[1].to.toLowerCase(), other);
+  assert.equal(hash, node.mined[1].hash);
+  assert.ok(contract.publicClient);
+});
+
+test("settings carry the WitnessLog address when deployments.json has one", () => {
+  const env = { BOND_ENV: "stage", RPC_URL: "http://rpc.test", PRIVATE_KEY: `0x${"1".repeat(64)}` };
+  assert.equal(readSettings(env, { stage: { chainId: 10143, uptimeBond: addr(9), block: 0 } }).witnessLog, null);
+  assert.equal(readSettings(env, { stage: { chainId: 10143, uptimeBond: addr(9), block: 0, witnessLog: addr(8) } }).witnessLog, addr(8));
 });

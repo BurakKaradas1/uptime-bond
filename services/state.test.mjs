@@ -7,9 +7,11 @@ import { after, test } from "node:test";
 import { randomUUID } from "node:crypto";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { registrationMessage } from "../screens/phone/message.js";
+import { witnessMessage, witnessOrderId } from "../screens/phone/witness.js";
 import { Status } from "./chain.mjs";
 import { openRegistry } from "./registry.mjs";
 import { createApp } from "./server.mjs";
+import { createWitness } from "./witness.mjs";
 import { createChainReader, createFeed, createOrderFilter, createOrdersReader, createState, createWatcherLog, readControlEvents } from "./state.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "uptime-bond-state-"));
@@ -322,4 +324,60 @@ test("only names that we gave out reach the stage", async () => {
   }
   assert.ok(state.snapshot().feed.length >= 1);
   assert.ok(state.snapshot().feed.every((f) => f.type === "order" && f.name === name));
+});
+
+test("hall witness: /state.witness, POST /witness, and the phones' witness orders stay off the stage", async () => {
+  let recent = [];
+  const ordersUrl = await listen(createServer((req, res) => res.end(JSON.stringify(recent))));
+  const registry = openRegistry(path(), 150);
+  const phone = privateKeyToAccount(generatePrivateKey());
+  const witnessName = registry.add(phone.address).name;
+  const otherName = registry.add(addr(1)).name;
+  const clock = { t: 1_800_000_000_000 };
+  const source = fakeSource();
+  const watcher = privateKeyToAccount(generatePrivateKey());
+  source.watchers = async () => [watcher.address.toLowerCase()];
+  source.id = 1;
+  source.outage = { status: Status.Open, recovered: false, openedAt: BigInt(clock.t / 1000), downVotes: 1, upVotes: 0, customerCount: 2, nextIndex: 0, amountEach: 0n };
+  const bond = addr(9);
+  const witness = createWitness({ registry, chainId: 10143, contract: bond, now: () => clock.t, log: () => {}, setTimer: () => {} });
+  const state = createState({
+    env: "stage", registry, source, firstBlock: 0, eventsFile: path(), logDir: path(), controlFile: path(), ordersUrl, witness, now: () => clock.t,
+  });
+  const url = await listen(createApp({ registry, origins: [], state }));
+  await state.chain.tick(); await state.orders.tick();
+
+  const summary = async () => (await (await fetch(`${url}/state`)).json()).witness;
+  assert.deepEqual(await summary(), { chainId: 10143, contract: bond, outageId: 1, open: true, total: 0, failed: 0 });
+
+  const orderId = witnessOrderId({ chainId: 10143, contract: bond, outageId: 1, cafe: witnessName });
+  const signature = await phone.signMessage({ message: witnessMessage({ chainId: 10143, contract: bond, outageId: 1, orderId, ok: false }) });
+  const post = (body) => fetch(`${url}/witness`, { method: "POST", body: JSON.stringify(body) });
+  const res = await post({ address: phone.address, outageId: 1, orderId, ok: false, signature });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { status: "accepted" });
+  assert.equal((await post({ address: phone.address, outageId: 1, orderId, ok: true, signature })).status, 401);
+  assert.deepEqual(await summary(), { chainId: 10143, contract: bond, outageId: 1, open: true, total: 1, failed: 1 });
+
+  // The witness order and a real order reach the order system after the start-up wait; only the real one
+  // reaches the stage.
+  await state.orders.tick();
+  for (let i = 0; i < 12; i++) {
+    clock.t += 2000;
+    const checks = [{ orderId: randomUUID(), at: clock.t, ok: true, reason: null }];
+    assert.equal(await state.acceptLog({ watcher: watcher.address, checks, signature: await watcher.signMessage({ message: JSON.stringify(checks) }) }), 200);
+    if (i === 8) {
+      recent = [{ orderId, cafe: witnessName, item: "cay", at: clock.t }, { orderId: randomUUID(), cafe: otherName, item: "cay", at: clock.t }];
+      await state.orders.tick();
+    }
+  }
+  assert.deepEqual(state.snapshot().feed.map((f) => [f.type, f.name]), [["order", otherName]]);
+});
+
+test("without a witness /state has no witness field and POST /witness is refused", async () => {
+  const registry = openRegistry(path(), 150);
+  const state = createState({ env: "stage", registry, source: fakeSource(), firstBlock: 0, eventsFile: path(), logDir: path(), controlFile: path(), ordersUrl: "http://127.0.0.1:1" });
+  const url = await listen(createApp({ registry, origins: [], state }));
+  assert.equal("witness" in (await (await fetch(`${url}/state`)).json()), false);
+  assert.equal((await fetch(`${url}/witness`, { method: "POST", body: "{}" })).status, 404);
 });
