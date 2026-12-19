@@ -6,7 +6,7 @@
 import hre from "hardhat";
 import { createWalletClient, custom, parseEther, type Hash } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { confirm, mon, run } from "./lib";
+import { confirm, deployArtifact, mon, run } from "./lib";
 
 const CUSTOMERS = Number(process.env.MEASURE_CUSTOMERS ?? 100);
 const PAYOUT = parseEther(process.env.MEASURE_PAYOUT ?? "0.0001");
@@ -32,13 +32,15 @@ async function main() {
     createWalletClient({ account, chain: me.chain, transport: custom(hre.network.provider) }),
   );
 
-  const { contract: bond, deploymentTransaction } = await hre.viem.sendDeploymentTransaction("UptimeBond", [
+  const deployed = await deployArtifact("UptimeBond", [
     me.account.address,
     [me.account.address, ephemeral[0].address, ephemeral[1].address],
     PAYOUT,
     SLASH,
   ]);
-  await track("deploy", deploymentTransaction.hash);
+  const deployTx = await publicClient.getTransaction({ hash: deployed.hash }); // mined by now
+  rows.push({ step: "deploy", gasUsed: deployed.receipt.gasUsed, gasLimit: deployTx.gas, price: deployed.receipt.effectiveGasPrice });
+  const bond = await hre.viem.getContractAt("UptimeBond", deployed.address);
 
   const lock = BigInt(Math.floor(Date.now() / 1000) + 3600);
   await track("fundBond", await bond.write.fundBond([lock], { value: PAYOUT * BigInt(CUSTOMERS) }));

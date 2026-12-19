@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import hre from "hardhat";
-import { formatEther, getAddress, parseEther, type Address, type Hash } from "viem";
+import { formatEther, getAddress, getContractAddress, parseEther, type Address, type Hash, type Hex } from "viem";
 
 export const CHAIN_ID = 10143;
 export const EXPLORER = "https://testnet.monadvision.com";
@@ -64,16 +64,52 @@ export async function bondContract(env: Env) {
   return hre.viem.getContractAt("UptimeBond", d.uptimeBond);
 }
 
-/** Waits for the receipt and fails loudly on a revert, so value transfers go strictly one at a time. */
+/**
+ * Prints the transaction first, then waits for the receipt and fails loudly on a revert,
+ * so value transfers go strictly one at a time. If waiting fails, the hash is already on screen:
+ * check it on the explorer before running the script again, or the money may be sent twice.
+ */
 export async function confirm(label: string, hash: Hash) {
+  console.log(`${label} sent: ${link("tx", hash)}`);
   const publicClient = await hre.viem.getPublicClient();
-  const receipt = await publicClient.waitForTransactionReceipt({ hash });
+  let receipt;
+  try {
+    receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
+  } catch (err) {
+    throw new Error(
+      `${label}: no receipt yet for ${link("tx", hash)} (${(err as Error).message.split("\n")[0]}). ` +
+        "It may still go through. Check it on the explorer before running this script again.",
+    );
+  }
   if (receipt.status !== "success") throw new Error(`${label} reverted: ${link("tx", hash)}`);
-  console.log(`${label}: ${link("tx", hash)} (gas ${receipt.gasUsed})`);
+  console.log(`${label} done (gas ${receipt.gasUsed})`);
   // Monad's reserve balance: an account may go below 10 MON only if it sent nothing in the last 3 blocks.
   // Blocks are ~0.4 s, so a short pause keeps the next value transfer from reverting.
   if (hre.network.name !== "hardhat") await new Promise((r) => setTimeout(r, 2000));
   return receipt;
+}
+
+/**
+ * Deploys from the first wallet. Monad RPC returns null for a transaction not yet in a block, so this never
+ * looks the transaction up: it sends, prints the hash and the address the contract will get, then reads the
+ * address from the receipt.
+ */
+export async function deployArtifact(name: string, args: readonly unknown[]) {
+  const [wallet] = await hre.viem.getWalletClients();
+  const publicClient = await hre.viem.getPublicClient();
+  const artifact = await hre.artifacts.readArtifact(name);
+  const nonce = await publicClient.getTransactionCount({ address: wallet.account.address, blockTag: "pending" });
+  const expected = getContractAddress({ from: wallet.account.address, nonce: BigInt(nonce) });
+  const hash = await wallet.deployContract({ abi: artifact.abi, bytecode: artifact.bytecode as Hex, args, nonce });
+  console.log(`${name} will be at ${link("address", expected)}`);
+  const receipt = await confirm(`deploy ${name}`, hash);
+  if (!receipt.contractAddress) throw new Error(`deploy ${name}: the receipt has no contract address (${hash})`);
+  return { address: getAddress(receipt.contractAddress), receipt, hash };
+}
+
+/** Sourcify only: hardhat-verify tries Etherscan first, which does not know chain 10143 and stops before Sourcify. */
+export async function verifyOnSourcify(address: Address, contract: string) {
+  await hre.run("verify:sourcify", { address, contract });
 }
 
 /** Explorer link on Monad testnet, plain value on a local chain. */

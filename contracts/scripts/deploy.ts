@@ -3,7 +3,10 @@
 //   BOND_ENV=rehearsal npx hardhat run scripts/deploy.ts --network monadTestnet
 import hre from "hardhat";
 import path from "node:path";
-import { addressEnv, bondEnv, CHAIN_ID, connectedChainId, deploymentsFile, link, mon, monEnv, readDeployments, writeDeployment, run } from "./lib";
+import {
+  addressEnv, bondEnv, CHAIN_ID, connectedChainId, deployArtifact, deploymentsFile, link, mon, monEnv,
+  readDeployments, run, verifyOnSourcify, writeDeployment,
+} from "./lib";
 
 async function main() {
   const env = bondEnv();
@@ -21,10 +24,14 @@ async function main() {
   const chainId = await connectedChainId();
   const file = path.relative(process.cwd(), deploymentsFile(chainId));
   const existing = readDeployments(chainId)[env];
-  if (existing && process.env.REPLACE !== "yes") {
+  // REPLACE must name the exact address being replaced, on the command line only (not in .env),
+  // so a value left over from a rehearsal can never replace the stage contract.
+  const replace = process.env.REPLACE?.trim().toLowerCase();
+  if (existing && replace !== existing.uptimeBond.toLowerCase()) {
     throw new Error(
       `${file} already has a ${env} contract (${existing.uptimeBond}). The server and watchers use it, and its bond ` +
-        `and registrations stay there. To deploy a new one anyway, run again with REPLACE=yes.`,
+        `and registrations stay there. To deploy a new one anyway, run once with REPLACE=${existing.uptimeBond}` +
+        (replace ? ` (REPLACE=${process.env.REPLACE} does not match).` : "."),
     );
   }
   if (chainId !== CHAIN_ID) console.log(`Chain ${chainId} is not Monad testnet: recording in ${file}, not deployments.json.`);
@@ -34,19 +41,15 @@ async function main() {
   console.log(`  server ${server}\n  watchers ${watchers.join(", ")}`);
   console.log(`  payout ${mon(payoutEach)} each, slash ${mon(slashAmount)}`);
 
-  const publicClient = await hre.viem.getPublicClient();
-  const { contract, deploymentTransaction } = await hre.viem.sendDeploymentTransaction("UptimeBond", [...args]);
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: deploymentTransaction.hash });
-  if (receipt.status !== "success") throw new Error("Deployment reverted");
-
-  writeDeployment(env, { chainId, uptimeBond: contract.address, block: Number(receipt.blockNumber) });
-  console.log(`Deployed: ${link("address", contract.address)} (block ${receipt.blockNumber}, gas ${receipt.gasUsed})`);
+  const { address, receipt } = await deployArtifact("UptimeBond", args);
+  writeDeployment(env, { chainId, uptimeBond: address, block: Number(receipt.blockNumber) });
+  console.log(`Deployed: ${link("address", address)} (block ${receipt.blockNumber})`);
   console.log(`${file}: ${env} ${existing ? "replaced" : "recorded"}`);
   console.log("Next: the company runs fund.ts, then each watcher runs register-watcher.ts (in this order).");
 
   if (chainId !== CHAIN_ID) return; // local test chain: nothing to verify
   try {
-    await hre.run("verify:verify", { address: contract.address, constructorArguments: [...args] });
+    await verifyOnSourcify(address, "src/UptimeBond.sol:UptimeBond");
   } catch (err) {
     console.warn(`Verification failed, retry with scripts/verify.ts: ${(err as Error).message}`);
   }
