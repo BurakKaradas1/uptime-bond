@@ -19,9 +19,19 @@ export const reasonOf = (error) => error.reason ?? error.shortMessage ?? error.m
  * Pays decided outages and closes expired ones.
  * contract: { nextOutageId(), getOutage(id, block?), payBatch(id, max), closeExpired(id) }.
  * Writes return { hash, block }. Reading at that block avoids an RPC node that is a little behind.
+ * onPayoutDone(id): optional, called when a "down" outage has nobody left to pay. It may be called again for
+ * the same outage, for example after a restart. It is not awaited and its errors never stop payments.
  */
-export function createSettler({ contract, now = Date.now, log = console.log }) {
+export function createSettler({ contract, onPayoutDone, now = Date.now, log = console.log }) {
   let from = 1n; // every outage before this one is finished
+
+  async function payoutDone(id) {
+    try {
+      await onPayoutDone?.(id);
+    } catch (error) {
+      log(`outage ${id}: onPayoutDone failed: ${reasonOf(error)}`);
+    }
+  }
 
   // Returns true when nothing is left to pay or to wait for.
   async function settleOne(id) {
@@ -44,6 +54,7 @@ export function createSettler({ contract, now = Date.now, log = console.log }) {
       outage = await contract.getOutage(id, block);
       log(`outage ${id}: ${outage.nextIndex}/${outage.customerCount} payments processed: ${hash}`);
     }
+    payoutDone(id);
     return true;
   }
 
@@ -97,9 +108,9 @@ export function createRegistrar({ contract, registry, log = console.log }) {
 }
 
 /** The server's loop. One step at a time; payments go first. A failed step is tried again on the next round. */
-export function createWorker({ contract, registry, now, log = console.log, intervalMs = 1000 }) {
+export function createWorker({ contract, registry, onPayoutDone, now, log = console.log, intervalMs = 1000 }) {
   const steps = {
-    payment: createSettler({ contract, now, log }),
+    payment: createSettler({ contract, onPayoutDone, now, log }),
     registration: createRegistrar({ contract, registry, log }),
   };
   const lastError = {};
