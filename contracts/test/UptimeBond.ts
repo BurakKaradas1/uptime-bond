@@ -23,7 +23,8 @@ function makeCustomers(n: number, offset = 0): Address[] {
   );
 }
 
-async function deployFixture() {
+/** Just deployed: no lock and no registered watcher yet. */
+async function freshFixture() {
   const [company, server, w1, w2, w3, stranger] = await hre.viem.getWalletClients();
   const publicClient = await hre.viem.getPublicClient();
   const bond = await hre.viem.deployContract("UptimeBond", [
@@ -40,9 +41,16 @@ async function deployFixture() {
   const asW2 = await as(w2);
   const asW3 = await as(w3);
   const asStranger = await as(stranger);
-  for (const w of [asW1, asW2, asW3]) await w.write.registerWatcher({ value: MIN_STAKE });
 
   return { bond, company, server, w1, w2, w3, stranger, publicClient, asServer, asW1, asW2, asW3, asStranger };
+}
+
+/** Locked for a day but still empty, with three registered watchers. */
+async function deployFixture() {
+  const f = await freshFixture();
+  await f.bond.write.fundBond([BigInt(await time.latest()) + DAY]);
+  for (const w of [f.asW1, f.asW2, f.asW3]) await w.write.registerWatcher({ value: MIN_STAKE });
+  return f;
 }
 
 /** Funded bond (locked for a day) with `n` registered customers. */
@@ -403,8 +411,29 @@ describe("UptimeBond", () => {
   });
 
   describe("review fixes", () => {
+    it("a watcher cannot register before the bond is locked", async () => {
+      const { bond, w1, asW1 } = await loadFixture(freshFixture);
+      await expect(asW1.write.registerWatcher({ value: MIN_STAKE })).to.be.rejectedWith("BondNotLocked");
+      const lock = BigInt(await time.latest()) + DAY;
+      await bond.write.fundBond([lock], { value: parseEther("1") });
+      await asW1.write.registerWatcher({ value: MIN_STAKE });
+      expect(await bond.read.watcherUnlockAt([w1.account.address])).to.equal(lock);
+      await expect(asW1.write.withdrawWatcherBond()).to.be.rejectedWith("BondLocked");
+    });
+
+    it("a watcher cannot join after the lock ended, but a registered one can still top up", async () => {
+      const { bond, w2, asW1, asW2 } = await loadFixture(freshFixture);
+      const lock = BigInt(await time.latest()) + DAY;
+      await bond.write.fundBond([lock], { value: parseEther("1") });
+      await asW2.write.registerWatcher({ value: MIN_STAKE });
+      await time.increaseTo(lock);
+      await expect(asW1.write.registerWatcher({ value: MIN_STAKE })).to.be.rejectedWith("BondNotLocked");
+      await asW2.write.registerWatcher({ value: 1n });
+      expect(await bond.read.watcherStake([w2.account.address])).to.equal(MIN_STAKE + 1n);
+    });
+
     it("rejects a lock in the past or now", async () => {
-      const { bond } = await loadFixture(deployFixture);
+      const { bond } = await loadFixture(freshFixture);
       const now = BigInt(await time.latest());
       await expect(bond.write.fundBond([0n], { value: 1n })).to.be.rejectedWith("InvalidLock");
       await expect(bond.write.fundBond([now], { value: 1n })).to.be.rejectedWith("InvalidLock");
