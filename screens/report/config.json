@@ -1,0 +1,6 @@
+{
+  "rpc": "https://testnet-rpc.monad.xyz",
+  "reportLog": null,
+  "explorer": "https://testnet.monadvision.com",
+  "reports": "/reports/"
+}

@@ -1,0 +1,290 @@
+// Outage report (#10): from 5 minutes before the outage opened until 5 minutes after the last payment.
+// Part 1 is published as soon as the payout ends, part 2 five minutes later. The file goes on the website;
+// only its SHA-256 fingerprint goes on chain (ReportLog). Breaking here never touches payouts or screens.
+//
+// The report holds no IP address and no device data. Customers appear by cafe name only.
+import { createHash } from "node:crypto";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { getAddress, parseAbi, verifyMessage } from "viem";
+
+export const REPORT_VERSION = 1;
+export const BEFORE_MS = 5 * 60_000;
+export const AFTER_MS = 5 * 60_000;
+/** Watchers check about once a second; a longer silence is shown as "kayıt yok". */
+export const GAP_MS = 5_000;
+
+export const UPTIME_BOND_EVENTS = parseAbi([
+  "event OutageOpened(uint256 indexed outageId, address indexed watcher, uint256 customerCount)",
+  "event VoteCast(uint256 indexed outageId, address indexed watcher, bool isDown)",
+  "event OutageDecided(uint256 indexed outageId, bool isDown, uint256 customerCount, uint256 amountEach)",
+  "event OutageExpired(uint256 indexed outageId)",
+  "event WatcherSlashed(uint256 indexed outageId, address indexed watcher, uint256 amount)",
+  "event Paid(uint256 indexed outageId, address indexed customer, uint256 amount)",
+  "event PaymentFailed(uint256 indexed outageId, address indexed customer, uint256 amount)",
+  "event RecoveryConfirmed(uint256 indexed outageId)",
+]);
+
+export const REPORT_LOG_ABI = parseAbi([
+  "function publish(uint256 outageId, uint8 part, bytes32 hash)",
+  "function reportHash(uint256 outageId, uint8 part) view returns (bytes32)",
+]);
+
+/** Time range a part covers, in ms. Part 1: 5 min before opening → payout end. Part 2: payout end → +5 min. */
+export function reportWindow(part, { openedAt, payoutDoneAt }) {
+  if (part === 1) return { from: openedAt - BEFORE_MS, to: payoutDoneAt };
+  if (part === 2) return { from: payoutDoneAt, to: payoutDoneAt + AFTER_MS };
+  throw new Error("part must be 1 or 2");
+}
+
+/** The signed text of a watcher log, as in SPEC.md: JSON.stringify of the checks array. */
+export const watcherLogMessage = (checks) => JSON.stringify(checks);
+
+async function verifyBatch(batch) {
+  try {
+    return await verifyMessage({
+      address: batch.watcher,
+      message: watcherLogMessage(batch.checks),
+      signature: batch.signature,
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** Times inside [from, to] with no check for longer than GAP_MS, including the edges. */
+export function findGaps(times, { from, to }, gapMs = GAP_MS) {
+  const sorted = times.filter((t) => t >= from && t <= to).sort((a, b) => a - b);
+  const gaps = [];
+  let last = from;
+  for (const t of sorted) {
+    if (t - last > gapMs) gaps.push({ from: last, to: t });
+    last = t;
+  }
+  if (to - last > gapMs) gaps.push({ from: last, to });
+  return gaps;
+}
+
+/**
+ * Builds one part of the report. Pure: same input, same bytes.
+ * - watcherLogs: POST /watcher-log bodies (SPEC.md). Whole signed batches that touch the window are kept,
+ *   so anyone can check the signatures again; unsigned or wrongly signed batches are left out and counted.
+ * - chainEvents: from fetchChainEvents().
+ * - companyLog: optional [{ at, text }], shown with the label "firma beyanı".
+ * - names: optional { address: cafeName } so customers show by cafe name only.
+ */
+export async function buildReport({
+  env,
+  chainId,
+  uptimeBond,
+  outageId,
+  part,
+  openedAt,
+  payoutDoneAt,
+  generatedAt,
+  watcherLogs = [],
+  chainEvents = [],
+  companyLog = null,
+  names = {},
+}) {
+  const window = reportWindow(part, { openedAt, payoutDoneAt });
+  const inWindow = (t) => t >= window.from && t <= window.to;
+
+  const byWatcher = new Map();
+  let rejectedBatches = 0;
+  for (const batch of watcherLogs) {
+    if (!Array.isArray(batch?.checks) || !batch.checks.some((c) => inWindow(c.at))) continue;
+    if (!(await verifyBatch(batch))) {
+      rejectedBatches += 1;
+      continue;
+    }
+    const key = getAddress(batch.watcher);
+    if (!byWatcher.has(key)) byWatcher.set(key, []);
+    byWatcher.get(key).push({ checks: batch.checks, signature: batch.signature });
+  }
+
+  const watchers = [...byWatcher.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([watcher, batches]) => {
+      batches.sort((a, b) => a.checks[0].at - b.checks[0].at);
+      const times = batches.flatMap((b) => b.checks.map((c) => c.at));
+      const checks = batches.flatMap((b) => b.checks).filter((c) => inWindow(c.at));
+      return {
+        watcher,
+        checks: checks.length,
+        failed: checks.filter((c) => !c.ok).length,
+        gaps: findGaps(times, window),
+        batches,
+      };
+    });
+
+  const lowerNames = Object.fromEntries(Object.entries(names).map(([a, n]) => [a.toLowerCase(), n]));
+  const nameOf = (address) => lowerNames[String(address).toLowerCase()] ?? "bilinmeyen";
+  const chain = chainEvents
+    .filter((e) => e.at >= window.from && e.at <= window.to)
+    .sort((a, b) => a.block - b.block || a.logIndex - b.logIndex)
+    .map(({ type, tx, block, at, args }) => {
+      const out = { type, tx, block, at, ...args };
+      // Customers by cafe name only, never by address.
+      if ("customer" in out) {
+        out.customer = nameOf(out.customer);
+      }
+      return out;
+    });
+
+  return {
+    version: REPORT_VERSION,
+    env,
+    chainId,
+    uptimeBond,
+    outageId,
+    part,
+    window,
+    generatedAt,
+    note: "Parmak izi dosyanın sonradan değişmediğini gösterir; içeriğin doğru olduğunu tek başına kanıtlamaz.",
+    watchers,
+    rejectedBatches,
+    missingWatchers: watchers.length === 0 ? "kayıt yok" : null,
+    chain,
+    company: companyLog ? { label: "firma beyanı", log: companyLog.filter((l) => inWindow(l.at)) } : null,
+  };
+}
+
+/** The exact bytes that are published and hashed. */
+export function serializeReport(report) {
+  return JSON.stringify(report, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2) + "\n";
+}
+
+/** SHA-256 of the file bytes, as 0x-prefixed bytes32 for ReportLog. */
+export function hashReport(bytes) {
+  return "0x" + createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Reads every UptimeBond event of one outage, with block times in ms. */
+export async function fetchChainEvents({ publicClient, uptimeBond, fromBlock, outageId }) {
+  const logs = await publicClient.getContractEvents({
+    address: uptimeBond,
+    abi: UPTIME_BOND_EVENTS,
+    fromBlock: BigInt(fromBlock),
+    args: { outageId: BigInt(outageId) },
+    strict: true,
+  });
+  const times = new Map();
+  for (const log of logs) {
+    if (!times.has(log.blockNumber)) {
+      const block = await publicClient.getBlock({ blockNumber: log.blockNumber });
+      times.set(log.blockNumber, Number(block.timestamp) * 1000);
+    }
+  }
+  return logs.map((log) => {
+    const { outageId: _id, ...args } = log.args;
+    return {
+      type: log.eventName,
+      tx: log.transactionHash,
+      block: Number(log.blockNumber),
+      logIndex: log.logIndex,
+      at: times.get(log.blockNumber),
+      args,
+    };
+  });
+}
+
+/** Writes the file, then its fingerprint on chain. Returns where the file is and the transaction. */
+export async function publishReport({ report, dir, walletClient, publicClient, reportLog }) {
+  const bytes = serializeReport(report);
+  const hash = hashReport(bytes);
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, `outage-${report.outageId}-part-${report.part}.json`);
+  await writeFile(file, bytes);
+  let tx = null;
+  if (walletClient && reportLog) {
+    tx = await walletClient.writeContract({
+      address: reportLog,
+      abi: REPORT_LOG_ABI,
+      functionName: "publish",
+      args: [BigInt(report.outageId), report.part, hash],
+    });
+    await publicClient.waitForTransactionReceipt({ hash: tx });
+  }
+  return { file, hash, tx };
+}
+
+/** Reads watcher log batches saved as JSON files (one POST /watcher-log body, or an array of them, per file). */
+export async function readWatcherLogs(dir) {
+  let files;
+  try {
+    files = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const batches = [];
+  for (const f of files.filter((f) => f.endsWith(".json")).sort()) {
+    const data = JSON.parse(await readFile(path.join(dir, f), "utf8"));
+    batches.push(...(Array.isArray(data) ? data : [data]));
+  }
+  return batches;
+}
+
+// Command line, for rehearsals until the server schedules reports itself:
+//   BOND_ENV=rehearsal RPC_URL=... node services/report.mjs --outage 1 --part 1 --paid-at <ms> [--logs data/watcher-logs]
+// Publishing on chain needs PRIVATE_KEY (the ReportLog publisher) and REPORT_LOG in the environment;
+// without them only the file is written.
+async function main() {
+  const { parseArgs } = await import("node:util");
+  const { createPublicClient, createWalletClient, http } = await import("viem");
+  const { privateKeyToAccount } = await import("viem/accounts");
+  const { values } = parseArgs({
+    options: {
+      outage: { type: "string" },
+      part: { type: "string" },
+      "paid-at": { type: "string" },
+      logs: { type: "string", default: "data/watcher-logs" },
+      out: { type: "string", default: "data/reports" },
+    },
+  });
+  const env = process.env.BOND_ENV;
+  if (env !== "rehearsal" && env !== "stage") throw new Error("Set BOND_ENV to rehearsal or stage.");
+  if (!process.env.RPC_URL) throw new Error("Set RPC_URL.");
+  const deployments = JSON.parse(await readFile(new URL("../deployments.json", import.meta.url), "utf8"));
+  const d = deployments[env];
+  if (!d) throw new Error(`No ${env} entry in deployments.json`);
+
+  const outageId = Number(values.outage);
+  const part = Number(values.part);
+  const payoutDoneAt = Number(values["paid-at"]);
+  if (!(outageId > 0) || !(payoutDoneAt > 0)) throw new Error("Give --outage, --part and --paid-at (ms).");
+
+  const publicClient = createPublicClient({ transport: http(process.env.RPC_URL) });
+  const chainEvents = await fetchChainEvents({ publicClient, uptimeBond: d.uptimeBond, fromBlock: d.block, outageId });
+  const opened = chainEvents.find((e) => e.type === "OutageOpened");
+  if (!opened) throw new Error(`Outage ${outageId} was not opened on chain`);
+
+  const report = await buildReport({
+    env,
+    chainId: d.chainId,
+    uptimeBond: d.uptimeBond,
+    outageId,
+    part,
+    openedAt: opened.at,
+    payoutDoneAt,
+    generatedAt: Date.now(),
+    watcherLogs: await readWatcherLogs(values.logs),
+    chainEvents,
+  });
+
+  const key = process.env.PRIVATE_KEY;
+  const reportLog = process.env.REPORT_LOG;
+  const walletClient = key && reportLog
+    ? createWalletClient({ account: privateKeyToAccount(key), transport: http(process.env.RPC_URL) })
+    : null;
+  const result = await publishReport({ report, dir: path.join(values.out, env), walletClient, publicClient, reportLog });
+  console.log(`report: ${result.file}\nsha256: ${result.hash}\ntx: ${result.tx ?? "not published (no PRIVATE_KEY/REPORT_LOG)"}`);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(`Error: ${error.message}`);
+    process.exitCode = 1;
+  });
+}

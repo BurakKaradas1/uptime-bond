@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Kesinti raporu · Kesinti Kefili</title>
+<style>
+  :root { --green:#12463c; --cream:#fff8ea; --ink:#23302c; --muted:#5c6a64; --red:#b3372b; --line:#e4dccb; }
+  * { box-sizing:border-box; margin:0; }
+  [hidden] { display:none !important; }
+  body { background:var(--cream); color:var(--ink); font:16px/1.5 system-ui,sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:32px 20px 48px; }
+  .brand { font-weight:700; color:var(--green); margin-bottom:12px; }
+  h1 { font-size:28px; line-height:1.2; margin-bottom:6px; }
+  h2 { font-size:19px; margin:28px 0 10px; }
+  .muted { color:var(--muted); }
+  #verdict { margin:20px 0; padding:18px 20px; border-radius:12px; font-weight:700; font-size:18px; background:#fff; border:2px solid var(--line); }
+  #verdict[data-state=ok] { background:var(--green); color:#fff; border-color:var(--green); }
+  #verdict[data-state=bad] { background:var(--red); color:#fff; border-color:var(--red); }
+  #verdict small { display:block; font-weight:400; font-size:14px; opacity:.9; overflow-wrap:anywhere; }
+  table { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line); border-radius:8px; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:13px; color:var(--muted); font-weight:600; }
+  td.mono, .mono { font-family:ui-monospace,monospace; font-size:13px; overflow-wrap:anywhere; }
+  .gap { color:var(--red); font-weight:600; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:99px; background:#f1e7d3; font-size:13px; font-weight:600; }
+  a { color:var(--green); }
+</style>
+</head>
+<body>
+<main>
+  <p class="brand">Kesinti Kefili</p>
+  <h1 id="title">Kesinti raporu</h1>
+  <p id="window" class="muted"></p>
+  <div id="verdict" data-state="wait">Rapor yükleniyor</div>
+  <p id="note" class="muted"></p>
+
+  <section id="watchers" hidden>
+    <h2>Gözcü kontrolleri</h2>
+    <p class="muted">Her gözcü kendi kaydını imzalar. İmzası tutmayan kayıtlar rapora girmez.</p>
+    <table><thead><tr><th>Gözcü</th><th>Kontrol</th><th>Başarısız</th><th>Kayıt yok</th></tr></thead><tbody></tbody></table>
+    <p id="rejected" class="muted"></p>
+  </section>
+
+  <section id="chain" hidden>
+    <h2>Zincirdeki işlemler</h2>
+    <table><thead><tr><th>Saat</th><th>Olay</th><th>Ayrıntı</th><th>İşlem</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="company" hidden>
+    <h2>Firma kaydı <span class="tag">firma beyanı</span></h2>
+    <p class="muted">Firmanın kendi logudur, karar ve ödemede kullanılmaz.</p>
+    <table><thead><tr><th>Saat</th><th>Kayıt</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <h2>Dosya</h2>
+  <p class="muted">Parmak izi (SHA-256): <span id="hash" class="mono">veri yok</span></p>
+  <p class="muted">Zincirdeki: <span id="onchain" class="mono">veri yok</span></p>
+  <p><a id="raw" href="#">Ham dosyayı aç</a></p>
+</main>
+<script type="module" src="report.js"></script>
+</body>
+</html>

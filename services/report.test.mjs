@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import {
+  buildReport,
+  findGaps,
+  hashReport,
+  publishReport,
+  reportWindow,
+  serializeReport,
+  watcherLogMessage,
+} from "./report.mjs";
+
+const OPENED = 1_797_700_000_000;
+const PAID = OPENED + 20_000;
+const CUSTOMER = "0x00000000000000000000000000000000000a11ce";
+
+async function signedBatch(account, checks) {
+  return { watcher: account.address, checks, signature: await account.signMessage({ message: watcherLogMessage(checks) }) };
+}
+
+/** One check a second from `from` to `to`, failing inside [downFrom, downTo). */
+function checks(from, to, downFrom = Infinity, downTo = -Infinity) {
+  const out = [];
+  for (let at = from; at <= to; at += 1000) {
+    const down = at >= downFrom && at < downTo;
+    out.push({ orderId: `o-${at}`, at, ok: !down, reason: down ? "timeout" : null });
+  }
+  return out;
+}
+
+const chainEvents = [
+  { type: "OutageOpened", tx: "0x01", block: 10, logIndex: 0, at: OPENED, args: { watcher: "0x1", customerCount: 1n } },
+  { type: "Paid", tx: "0x02", block: 12, logIndex: 0, at: PAID, args: { customer: CUSTOMER, amount: 10_000_000_000_000_000n } },
+  { type: "RecoveryConfirmed", tx: "0x03", block: 20, logIndex: 0, at: PAID + 60_000, args: {} },
+];
+
+async function sampleInput(extra = {}) {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const from = OPENED - 5 * 60_000;
+  return {
+    w1,
+    input: {
+      env: "rehearsal",
+      chainId: 10143,
+      uptimeBond: "0x0000000000000000000000000000000000000b0d",
+      outageId: 1,
+      part: 1,
+      openedAt: OPENED,
+      payoutDoneAt: PAID,
+      generatedAt: PAID + 1,
+      watcherLogs: [await signedBatch(w1, checks(from, PAID, OPENED - 2000, PAID))],
+      chainEvents,
+      names: { "0x00000000000000000000000000000000000A11CE": "Mavi Fincan 12" },
+      ...extra,
+    },
+  };
+}
+
+test("windows: part 1 from 5 minutes before opening to payout end, part 2 the next 5 minutes", () => {
+  assert.deepEqual(reportWindow(1, { openedAt: OPENED, payoutDoneAt: PAID }), { from: OPENED - 300_000, to: PAID });
+  assert.deepEqual(reportWindow(2, { openedAt: OPENED, payoutDoneAt: PAID }), { from: PAID, to: PAID + 300_000 });
+  assert.throws(() => reportWindow(3, { openedAt: OPENED, payoutDoneAt: PAID }));
+});
+
+test("gaps: silences over 5 seconds, including the edges, are 'kayıt yok'", () => {
+  const w = { from: 0, to: 30_000 };
+  assert.deepEqual(findGaps([1000, 2000, 3000, 20_000, 21_000], w), [
+    { from: 3000, to: 20_000 },
+    { from: 21_000, to: 30_000 },
+  ]);
+  assert.deepEqual(findGaps([], w), [{ from: 0, to: 30_000 }]);
+  assert.deepEqual(findGaps([8000], w).at(0), { from: 0, to: 8000 });
+});
+
+test("the report keeps signed watcher checks, counts failures and shows customers by cafe name", async () => {
+  const { w1, input } = await sampleInput();
+  const report = await buildReport(input);
+  assert.equal(report.watchers.length, 1);
+  const w = report.watchers[0];
+  assert.equal(w.watcher, w1.address);
+  assert.equal(w.checks, 321); // one a second over 5 min 20 s
+  assert.equal(w.failed, 22);
+  assert.deepEqual(w.gaps, []);
+  assert.equal(report.rejectedBatches, 0);
+  // Only part-1 events; RecoveryConfirmed falls after the window.
+  assert.deepEqual(report.chain.map((e) => e.type), ["OutageOpened", "Paid"]);
+  assert.equal(report.chain[1].customer, "Mavi Fincan 12");
+  assert.equal(report.company, null);
+});
+
+test("no IP, no device data and no customer address in the file", async () => {
+  const { input } = await sampleInput();
+  const text = serializeReport(await buildReport(input));
+  assert.doesNotMatch(text, /a11ce/i);
+  assert.doesNotMatch(text, /"ip"|user-?agent|device/i);
+});
+
+test("a forged or unsigned batch is left out and counted", async () => {
+  const { w1, input } = await sampleInput();
+  const other = privateKeyToAccount(generatePrivateKey());
+  const forged = await signedBatch(other, checks(OPENED, OPENED + 3000, OPENED, OPENED + 3000));
+  forged.watcher = w1.address; // claims to be w1
+  const unsigned = { watcher: w1.address, checks: checks(OPENED, OPENED + 1000), signature: "0x" };
+  const report = await buildReport({ ...input, watcherLogs: [...input.watcherLogs, forged, unsigned] });
+  assert.equal(report.rejectedBatches, 2);
+  assert.equal(report.watchers[0].batches.length, 1);
+});
+
+test("a watcher that went silent shows the gap", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const from = OPENED - 300_000;
+  const { input } = await sampleInput({
+    watcherLogs: [await signedBatch(w1, [...checks(from, from + 10_000), ...checks(OPENED, PAID)])],
+  });
+  const report = await buildReport(input);
+  assert.deepEqual(report.watchers[0].gaps, [{ from: from + 10_000, to: OPENED }]);
+});
+
+test("no watcher data says 'kayıt yok' instead of inventing numbers", async () => {
+  const { input } = await sampleInput({ watcherLogs: [] });
+  const report = await buildReport(input);
+  assert.deepEqual(report.watchers, []);
+  assert.equal(report.missingWatchers, "kayıt yok");
+});
+
+test("the company log is labelled 'firma beyanı'", async () => {
+  const { input } = await sampleInput({ companyLog: [{ at: OPENED + 1000, text: "db restart" }, { at: 0, text: "old" }] });
+  const report = await buildReport(input);
+  assert.deepEqual(report.company, { label: "firma beyanı", log: [{ at: OPENED + 1000, text: "db restart" }] });
+});
+
+test("same input gives the same bytes; one changed character changes the fingerprint", async () => {
+  const { input } = await sampleInput();
+  const a = serializeReport(await buildReport(input));
+  const b = serializeReport(await buildReport(input));
+  assert.equal(a, b);
+  const hash = hashReport(a);
+  assert.match(hash, /^0x[0-9a-f]{64}$/);
+  const tampered = a.replace("Mavi Fincan 12", "Mavi Fincan 13");
+  assert.notEqual(hashReport(tampered), hash);
+});
+
+test("publishReport writes the file whose hash it returns (no chain without a wallet)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "report-"));
+  try {
+    const { input } = await sampleInput();
+    const report = await buildReport(input);
+    const result = await publishReport({ report, dir });
+    assert.equal(result.tx, null);
+    assert.equal(hashReport(await readFile(result.file)), result.hash);
+    assert.match(path.basename(result.file), /^outage-1-part-1\.json$/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
