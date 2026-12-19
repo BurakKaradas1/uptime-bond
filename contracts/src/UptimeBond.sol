@@ -12,6 +12,9 @@ contract UptimeBond is IUptimeBond {
     uint256 public constant QUORUM = 2;
     /// @dev Gas forwarded to each customer. Enough for a plain wallet, too little to grief the batch.
     uint256 public constant PAY_GAS = 30_000;
+    /// @dev Longest lock from now. Stops a lock in milliseconds from freezing the bond for ever.
+    uint256 public constant MAX_LOCK = 365 days;
+    uint256 public constant WATCHER_COUNT = 3;
 
     address public immutable company;
     address public immutable server;
@@ -36,6 +39,10 @@ contract UptimeBond is IUptimeBond {
     mapping(address => bool) public isWatcher;
     mapping(address => uint256) public watcherStake;
     mapping(address => bool) public watcherWithdrawn;
+    /// @notice When a watcher may take its stake back: the company's lock at the watcher's first registration.
+    ///         Later extensions by the company do not move it.
+    mapping(address => uint256) public watcherUnlockAt;
+    mapping(address => bool) private _watcherJoined;
 
     mapping(uint256 => Outage) private _outages;
     /// @dev 0 = no vote, 1 = down, 2 = up.
@@ -62,6 +69,7 @@ contract UptimeBond is IUptimeBond {
     error AlreadyRecovered();
     error TransferFailed();
     error Reentrancy();
+    error InvalidLock();
     error InvalidConfig();
 
     modifier onlyCompany() {
@@ -85,6 +93,7 @@ contract UptimeBond is IUptimeBond {
 
     constructor(address server_, address[] memory watchers_, uint256 payoutEach_, uint256 slashAmount_) {
         if (slashAmount_ == 0) revert InvalidConfig();
+        if (server_ == address(0) || watchers_.length != WATCHER_COUNT) revert InvalidConfig();
         company = msg.sender;
         server = server_;
         payoutEach = payoutEach_;
@@ -106,6 +115,7 @@ contract UptimeBond is IUptimeBond {
 
     function fundBond(uint256 newLockUntil) external payable onlyCompany {
         if (newLockUntil < lockUntil) revert LockCannotShrink();
+        if (newLockUntil <= block.timestamp || newLockUntil > block.timestamp + MAX_LOCK) revert InvalidLock();
         lockUntil = newLockUntil;
         bond += msg.value;
         emit BondFunded(msg.value, newLockUntil);
@@ -128,12 +138,16 @@ contract UptimeBond is IUptimeBond {
         uint256 stake = watcherStake[msg.sender] + msg.value;
         if (stake < minWatcherStake()) revert NotEnoughStake();
         watcherStake[msg.sender] = stake;
+        if (!_watcherJoined[msg.sender]) {
+            _watcherJoined[msg.sender] = true;
+            watcherUnlockAt[msg.sender] = lockUntil;
+        }
         emit WatcherRegistered(msg.sender, stake);
     }
 
     function withdrawWatcherBond() external nonReentrant {
         if (!isWatcher[msg.sender] || watcherWithdrawn[msg.sender]) revert NotWatcher();
-        if (block.timestamp < lockUntil) revert BondLocked();
+        if (block.timestamp < watcherUnlockAt[msg.sender]) revert BondLocked();
         if (_hasOpenOutage()) revert OutageInProgress();
         uint256 amount = watcherStake[msg.sender];
         watcherStake[msg.sender] = 0;
@@ -198,9 +212,10 @@ contract UptimeBond is IUptimeBond {
         Outage storage o = _outages[outageId];
         if (o.status != Status.Down) revert NotDown();
         uint256 start = o.nextIndex;
+        uint256 remaining = o.customerCount - start;
+        if (maxCount > remaining) maxCount = remaining; // no overflow, even for type(uint256).max
+        if (maxCount == 0) return;
         uint256 end = start + maxCount;
-        if (end > o.customerCount) end = o.customerCount;
-        if (end <= start) return;
 
         uint256 amount = o.amountEach;
         // Move the queue and release the reservation before any external call.
