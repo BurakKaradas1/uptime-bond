@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#12463c">
+<meta name="robots" content="noindex">
+<title>Kesinti Kefili</title>
+<style>
+  :root { --green:#12463c; --cream:#fff8ea; --ink:#23302c; --muted:#5c6a64; --red:#b3372b; }
+  * { box-sizing:border-box; margin:0; }
+  [hidden] { display:none !important; }
+  body { min-height:100dvh; display:flex; flex-direction:column; background:var(--cream); color:var(--ink); font:17px/1.5 system-ui,sans-serif; }
+  .awning { height:72px; background:repeating-linear-gradient(90deg,var(--green) 0 40px,#fff 40px 80px); border-bottom:6px solid #0c332c; }
+  main { flex:1; width:100%; max-width:440px; margin:0 auto; padding:36px 22px; }
+  .brand { font-weight:700; color:var(--green); margin-bottom:28px; }
+  h1 { font-size:30px; line-height:1.2; text-wrap:balance; margin-bottom:14px; }
+  .sign { background:var(--green); color:#fff; border-radius:14px; padding:30px 22px; margin-bottom:22px; }
+  .sign p { opacity:.85; }
+  .sign strong { display:block; font-size:34px; line-height:1.15; overflow-wrap:anywhere; }
+  button { width:100%; min-height:56px; margin-top:26px; border:0; border-radius:12px; background:var(--green); color:#fff; font:700 18px system-ui,sans-serif; cursor:pointer; }
+  button:disabled { opacity:.55; }
+  button:focus-visible { outline:3px solid #e39a2d; outline-offset:3px; }
+  #status { font-size:21px; font-weight:700; }
+  #count { color:var(--muted); margin-bottom:18px; }
+  #message, #offline { color:var(--red); font-weight:600; margin-top:16px; }
+  section { display:none; }
+  [data-view=loading] #loading, [data-view=start] #start, [data-view=registered] #registered, [data-view=full] #full { display:block; }
+  footer { max-width:440px; margin:0 auto; padding:0 22px 28px; color:var(--muted); font-size:14px; }
+</style>
+</head>
+<body data-view="loading">
+<div class="awning" aria-hidden="true"></div>
+<main>
+  <p class="brand">Kesinti Kefili</p>
+  <section id="loading"><h1>Yükleniyor</h1></section>
+  <section id="start">
+    <h1>Bugün bir kafen var</h1>
+    <p>Katıl, sana bir kafe adı verelim. Akşamki sunumda kafenin sipariş sistemi çökecek, telafisi bu telefona gelecek.</p>
+    <button id="join" type="button">Kafemi aç</button>
+  </section>
+  <section id="registered" aria-live="polite">
+    <div class="sign"><p>Senin kafen</p><strong id="name"></strong></div>
+    <p id="status"></p>
+    <p id="count"></p>
+    <p>Sunum sırasında bu sayfayı aynı telefonda ve aynı tarayıcıda yeniden aç.</p>
+    <p id="offline" hidden>Bağlantı koptu. Kaydın duruyor, yeniden bağlanıyoruz.</p>
+  </section>
+  <section id="full"><h1>Kontenjan doldu</h1><p>Sunumu perdeden izleyebilirsin.</p></section>
+  <p id="message" role="alert"></p>
+</main>
+<footer>Test MON'un gerçek para değeri yoktur. Ödeme, yarışmadaki oyuna bağlı değildir. Ad, telefon veya e-posta istemiyoruz.</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

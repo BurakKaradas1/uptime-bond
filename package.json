@@ -1,0 +1,20 @@
+{
+  "name": "uptime-bond",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "server": "node services/server.mjs",
+    "build:phone": "esbuild screens/phone/app.js --bundle --minify --format=esm --target=es2020 --outfile=docs/app.js",
+    "test": "node --test \"services/*.test.mjs\""
+  },
+  "dependencies": {
+    "viem": "^2.58.14"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
