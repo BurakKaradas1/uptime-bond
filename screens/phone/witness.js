@@ -27,6 +27,8 @@ export const witnessKey = (w) => `${w.chainId}:${String(w.contract).toLowerCase(
 export function orderOutcome({ status, accepted, error }) {
   if (error) return false; // no answer at all, or it took too long
   if (status >= 500) return false;
-  if (status >= 200 && status < 300) return Boolean(accepted);
+  // 2xx that is not the order system's echo (a Wi-Fi login page answering for it): the order system was never
+  // reached, so there is nothing to claim either way.
+  if (status >= 200 && status < 300) return accepted ? true : null;
   return null; // 4xx: the order system answered, so it runs; this attempt says nothing about an outage
 }

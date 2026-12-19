@@ -129,6 +129,9 @@ export function createWitness({
     for (const line of text.split("\n")) {
       try { if (line) keep(JSON.parse(line)); } catch { /* half-written line */ }
     }
+    // Every outage found on disk waits for its record: the server may have stopped before writing it, and a newer
+    // outage may be the current one now. An outage already on chain is only checked, not written again.
+    for (const id of outages.keys()) retryAt.set(id, 0);
   }
 
   const windowOpen = (outage) => {
@@ -207,6 +210,9 @@ export function createWitness({
     // A round that failed (RPC busy) is tried again on a later /state read, without a restart. Every outage
     // waiting for one, not only the current one: a new outage may have opened since.
     for (const [id, at] of retryAt) {
+      // The current outage's window may still be open after a restart: its own timer handles it.
+      const opened = outage?.id === id ? openedAtMs(outage) : null;
+      if (opened != null && now() < opened + acceptMs) continue;
       if (now() >= at && !running.has(id)) {
         retryAt.delete(id);
         finalize(id);

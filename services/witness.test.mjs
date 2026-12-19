@@ -369,7 +369,8 @@ test("phone: witnesses while the server's window is open, in any vote stage, onc
 
 test("phone: only an answer that says something about an outage is signed", () => {
   assert.equal(orderOutcome({ status: 200, accepted: true }), true);
-  assert.equal(orderOutcome({ status: 200, accepted: false }), false);
+  // 200 that is not the order system's echo, e.g. a Wi-Fi login page: the order system was never reached.
+  assert.equal(orderOutcome({ status: 200, accepted: false }), null);
   assert.equal(orderOutcome({ error: true }), false);
   assert.equal(orderOutcome({ status: 502 }), false);
   assert.equal(orderOutcome({ status: 400 }), null);
@@ -386,4 +387,36 @@ test("projector: 'X telefonun Y'sinde sipariş geçmedi', hidden under 10 result
   assert.equal(witnessText({ outageId: 1, total: 10, failed: 11 }, 1), null);
   const suffixes = { 1: "1'inde", 3: "3'ünde", 6: "6'sında", 9: "9'unda", 10: "10'unda", 20: "20'sinde", 40: "40'ında", 50: "50'sinde", 60: "60'ında", 100: "100'ünde", 4: "4'ünde", 5: "5'inde", 8: "8'inde", 2: "2'sinde", 7: "7'sinde", 30: "30'unda", 70: "70'inde", 80: "80'inde", 90: "90'ında" };
   for (const [n, s] of Object.entries(suffixes)) assert.equal(inSuffix(Number(n)), s, n);
+});
+
+test("after a restart, results of an older outage are recorded even when a newer outage is the current one", async () => {
+  await withDir(async (dir) => {
+    const first = setup({ dir });
+    for (const a of first.accounts) await first.witness.accept(await phone(a, 1, false), first.outage);
+    // The server stops before outage 1 is recorded; outage 2 opens after the restart.
+    const recorded = [];
+    const again = setup({ dir, accounts: first.accounts, recordedHash: async () => null, record: async (...a) => { recorded.push(a); return "0xtx"; } });
+    again.advance(10 * 60_000);
+    const outage2 = { id: 2, openedAt: again.clock.t };
+    again.witness.observe(outage2); // the /state read itself starts outage 1's record
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(recorded.map((r) => r.slice(0, 3)), [[1, 3, 3]]);
+    const result = await again.witness.finalize(1); // the round already running
+    assert.equal(result.total, 3);
+  });
+});
+
+test("after a restart, the current outage's open window is not closed early", async () => {
+  await withDir(async (dir) => {
+    const first = setup({ dir });
+    await first.witness.accept(await phone(first.accounts[0], 1, false), first.outage);
+    let records = 0;
+    const again = setup({ dir, accounts: first.accounts, recordedHash: async () => null, record: async () => { records++; return "0xtx"; } });
+    again.advance(30_000);
+    again.witness.observe(again.outage);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(records, 0);
+    assert.equal(again.witness.summary(again.outage).open, true);
+    assert.equal((await again.witness.accept(await phone(first.accounts[1], 1, true), again.outage)).status, 200);
+  });
 });
