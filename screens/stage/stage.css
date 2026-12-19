@@ -36,7 +36,7 @@ body {
 .headline p { font-size: 1.5vw; color: var(--muted); min-height: 1.4em; }
 [data-phase=down] .headline h1, [data-phase=voting] .headline h1 { color: var(--red); }
 
-.grid { display: grid; grid-template-columns: 1fr 1.35fr 1fr; gap: 1.4vw; padding: 0 2.4vw; min-height: 0; }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1fr); gap: 1.4vw; padding: 0 2.4vw; min-height: 0; }
 .panel {
   background: var(--paper); border: .15vw solid var(--line); border-radius: 1vw;
   padding: 2vh 1.4vw; display: flex; flex-direction: column; gap: 2vh; min-height: 0;

@@ -49,6 +49,26 @@ export const samples = {
     ...base,
     outage: { id: 2, status: "rejected", votes: [{ watcher: 2, isDown: true, tx: tx(2) }, { watcher: 1, isDown: false, tx: tx(4) }, { watcher: 3, isDown: false, tx: tx(5) }], customers: 45, paid: 0, amountEach: "0.01", detectMs: null, payoutMs: null },
   },
+  // One payment failed and is not retried: the payout is over at 44 / 45.
+  partial: {
+    ...base,
+    service: "down",
+    outage: { id: 1, status: "down", votes, customers: 45, paid: 44, amountEach: "0.01", detectMs: 3200, payoutMs: 1910 },
+    feed: [...base.feed, ...paidFeed, { seq: 40, type: "failed", name: "Meraklı Kaşık 13", amount: "0.01", tx: null, at: now }],
+  },
+  // Bond and customer pool were empty at the decision: amountEach is 0 and nothing is paid.
+  nofunds: {
+    ...base,
+    bond: { amount: "0.0", lockUntil: Math.floor(now / 1000) + 3600 },
+    service: "down",
+    outage: { id: 3, status: "down", votes, customers: 45, paid: 0, amountEach: "0", detectMs: 3100, payoutMs: null },
+  },
+  // The service fell again after a recovered outage; no vote yet for the new one.
+  second: {
+    ...base,
+    service: "down",
+    outage: { id: 1, status: "recovered", votes, customers: 45, paid: 45, amountEach: "0.01", detectMs: 3200, payoutMs: 1840 },
+  },
   nodata: {
     env: null,
     service: "unknown",

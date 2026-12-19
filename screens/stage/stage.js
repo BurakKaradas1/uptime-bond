@@ -19,14 +19,36 @@ function setText(id, value, { missing = "veri yok" } = {}) {
   el.classList.toggle("nodata", !has && missing === "veri yok");
 }
 
+const CLOSED = ["recovered", "rejected", "expired"];
+
+// The outage the panels should show. A closed outage stays on screen while the service is up;
+// once the service goes down again it belongs to the past, so the panels start empty.
+function currentOutage(state) {
+  const o = state?.outage ?? null;
+  return o && state.service === "down" && CLOSED.includes(o.status) ? null : o;
+}
+
+// Payout facts of a "down" decision. paid counts successful payments only (#7 to confirm);
+// a failed payment is not retried, so the end is known from payoutMs as well.
+function payoutOf(o) {
+  const noFunds = o.customers > 0 && o.amountEach != null && Number(o.amountEach) === 0;
+  const known = o.paid != null && o.customers != null;
+  const done = noFunds || o.payoutMs != null || (known && o.paid >= o.customers);
+  const missed = known && done && !noFunds ? Math.max(0, o.customers - o.paid) : 0;
+  return { noFunds, done, missed };
+}
+
 // The sentence at the top tells the hall what is happening right now.
 function phaseOf(state) {
   if (!state) return ["offline", "Veri yok", "Sunucuya ulaşılamıyor. Yeniden deniyoruz."];
-  const o = state.outage;
+  const o = currentOutage(state);
   if (o?.status === "open") return ["voting", "Gözcüler oy veriyor", "Üç gözcüden ikisi aynı şeyi derse karar zincirde çıkar."];
   if (o?.status === "down") {
     if (o.customers === 0) return ["down", "Kesinti onaylandı", "Kayıtlı kafe yoktu, ödeme yapılmadı."];
-    if (o.paid !== null && o.customers !== null && o.paid >= o.customers) return ["paid", "Herkese ödendi", "Parayı hizmeti çöken firmanın teminatı ödedi."];
+    const { noFunds, done, missed } = payoutOf(o);
+    if (noFunds) return ["down", "Kesinti onaylandı, teminat kalmadı", "Ödenecek para yoktu, kimseye ödeme yapılmadı."];
+    if (done && missed > 0) return ["paid", `Ödeme tamamlandı, ${missed} kafeye gitmedi`, "Gitmeyen ödemelerin tutarı müşteri havuzuna döndü."];
+    if (done) return ["paid", "Herkese ödendi", "Parayı hizmeti çöken firmanın teminatı ödedi."];
     return ["paying", "Kesinti onaylandı, ödeme yapılıyor", "Teminattan her kafeye otomatik ödeme gidiyor."];
   }
   if (state.service === "down") return ["down", "Sipariş sistemi çöktü", "Gözcüler test siparişiyle kontrol ediyor."];
@@ -58,9 +80,9 @@ function renderGuarantee(state) {
 }
 
 function renderOutage(state) {
-  const o = state?.outage ?? null;
-  // Before any outage the payout area is empty, so a large QR takes its place.
-  document.body.dataset.outage = o ? "yes" : "none";
+  const o = currentOutage(state);
+  // Only a known calm moment gets the large QR: not while offline, not while the service is down.
+  document.body.dataset.outage = state && !o && state.service !== "down" ? "none" : "yes";
   setText("outage-id", o ? `kesinti #${o.id}` : "", { missing: "" });
 
   $("watchers").querySelectorAll("li").forEach((li, i) => {
@@ -76,18 +98,21 @@ function renderOutage(state) {
   });
 
   const paying = o && (o.status === "down" || o.status === "recovered");
+  const facts = paying ? payoutOf(o) : { noFunds: false, done: false };
+  const dash = state ? "—" : null; // offline: "veri yok", not an empty dash
   if (paying && o.paid != null && o.customers != null) {
     setText("paid", `${o.paid} / ${o.customers}`);
     $("bar").style.width = `${o.customers ? Math.min(100, (100 * o.paid) / o.customers) : 0}%`;
   } else {
-    setText("paid", paying ? null : "—");
+    setText("paid", paying ? null : dash);
     $("bar").style.width = "0";
   }
-  setText("each", paying && o.amountEach ? `kafe başına ${o.amountEach} MON` : "", { missing: "" });
+  setText("each", paying && !facts.noFunds && o.amountEach ? `kafe başına ${o.amountEach} MON` : facts.noFunds ? "teminat kalmadı" : "", { missing: "" });
 
   // Both times come from the server, measured on chain; nothing here is animated.
-  const detect = o?.detectMs != null ? seconds(o.detectMs) : o?.status === "open" ? "ölçülüyor" : "—";
-  const payout = o?.payoutMs != null ? seconds(o.payoutMs) : o?.status === "down" && o.customers > 0 ? "sürüyor" : "—";
+  const detect = o?.detectMs != null ? seconds(o.detectMs) : o?.status === "open" ? "ölçülüyor" : dash;
+  const payout = o?.payoutMs != null ? seconds(o.payoutMs)
+    : o?.status === "down" && o.customers > 0 && !facts.done ? "sürüyor" : dash;
   setText("detect", detect);
   setText("payout", payout);
 
@@ -149,6 +174,13 @@ function render(state) {
 let lastOk = 0;
 async function poll() {
   try {
+    await pollOnce();
+  } finally {
+    setTimeout(poll, POLL_MS);
+  }
+}
+async function pollOnce() {
+  try {
     const res = await fetch(`/state?t=${Date.now()}`, { cache: "no-store", signal: AbortSignal.timeout(4000) });
     if (!res.ok) throw new Error(`status ${res.status}`);
     render(await res.json());
@@ -171,6 +203,5 @@ if (demo !== null) {
   $("clock").textContent = `örnek veri: ${demo}`;
 } else {
   poll();
-  setInterval(poll, POLL_MS);
   setInterval(tickClock, 1000);
 }
