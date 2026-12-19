@@ -119,6 +119,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   });
   app.listen(port, "127.0.0.1", () => {
     console.log(`orders ready on ${port}, origins: ${origins}`);
-    process.send?.({ type: "ready", port });
+    // The control program may already be gone. The callback keeps that from crashing us; "disconnect" ends us cleanly.
+    process.send?.({ type: "ready", port }, () => {});
   });
 }
