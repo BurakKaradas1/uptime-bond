@@ -1,7 +1,8 @@
 // Creates the five test-only wallets (company, server, three watchers) without anyone seeing a key.
 // Each key is written straight into its own git-ignored file and never printed; only addresses are shown.
 // Run it yourself, once, in contracts/:   node scripts/new-wallets.mjs
-// An existing wallet file is never overwritten: running it again only prints the addresses.
+// An existing wallet file is never overwritten. An existing .env keeps its key and settings; only its
+// *_ADDRESS lines are set to the wallets that exist now.
 //
 //   .env            company wallet + public addresses + amounts: deploy.ts, fund.ts, distribute.ts, status.ts
 //   .env.server     give to whoever runs the server (#4)
@@ -78,7 +79,30 @@ BOND_ENV=rehearsal
   writeFileSync(path.join(dir, file), body, { mode: 0o600, flag: "wx" });
 }
 
+// A .env that was already there (filled by hand, or kept while another wallet file was replaced) must point at
+// the wallets that exist now, or distribute.ts and deploy.ts would use old or empty addresses.
+// Runs after the wallet files are written, so an address never names a key that was not saved.
+const updated = [];
+if (!created.some((c) => c.role === "company")) {
+  const envFile = path.join(dir, ".env");
+  const before = readFileSync(envFile, "utf8");
+  let text = before;
+  for (const line of publicLines.split("\n")) {
+    const name = line.slice(0, line.indexOf("="));
+    const re = new RegExp(`^${name}=[^\\r\\n]*`, "m");
+    if (re.test(text)) {
+      if (text.match(re)[0] !== line) updated.push(name);
+      text = text.replace(re, line);
+    } else {
+      updated.push(name);
+      text = (text === "" || text.endsWith("\n") ? text : text + "\n") + line + "\n";
+    }
+  }
+  if (text !== before) writeFileSync(envFile, text);
+}
+
 console.log(created.length ? `Created: ${created.map((c) => c.file).join(", ")}` : "No new wallet: all files already exist.");
+if (updated.length) console.log(`Updated in .env: ${updated.join(", ")}`);
 console.log("Addresses (public, safe to share):");
 for (const { role } of roles) console.log(`  ${role.padEnd(10)} ${addresses[role]}`);
 console.log(`
