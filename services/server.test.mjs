@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -82,4 +82,36 @@ test("never overwrites a damaged file", () => {
   writeFileSync(file, "{");
   assert.throws(() => openRegistry(file, 150));
   assert.equal(readFileSync(file, "utf8"), "{");
+});
+
+test("serves the report page and only published reports", async () => {
+  const reportsDir = mkdtempSync(join(dir, "reports-"));
+  mkdirSync(join(reportsDir, "stage"));
+  writeFileSync(join(reportsDir, "stage", "outage-1-part-1.json"), '{"part":1}\n');
+  writeFileSync(join(reportsDir, "stage", "outage-1-part-2.json.0123456789abcdef.pending"), "draft");
+  writeFileSync(join(reportsDir, "stage", "outage-2-part-1.unpublished.json"), "draft");
+  const app = createApp({ registry: openRegistry(join(dir, `${++n}.json`), 150), origins: [ORIGIN], reportsDir });
+  servers.push(app);
+  await new Promise((resolve) => app.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const get = (p) => fetch(url + p);
+
+  const page = await get("/report?env=stage&outage=1&part=1");
+  assert.equal(page.url, `${url}/report/?env=stage&outage=1&part=1`);
+  assert.match(await page.text(), /Kesinti raporu/);
+  assert.match((await get("/report/report.js")).headers.get("content-type"), /javascript/);
+  assert.equal((await (await get("/report/config.json")).json()).reports, "/reports/");
+
+  const report = await get("/reports/stage/outage-1-part-1.json");
+  assert.equal(report.status, 200);
+  assert.equal(await report.text(), '{"part":1}\n'); // the exact bytes, so the fingerprint still matches
+  assert.equal(report.headers.get("cache-control"), "no-store");
+  for (const bad of [
+    "/reports/stage/outage-1-part-2.json",
+    "/reports/stage/outage-1-part-2.json.0123456789abcdef.pending",
+    "/reports/stage/outage-2-part-1.unpublished.json",
+    "/reports/other/outage-1-part-1.json",
+    "/reports/stage/..%2f..%2fpackage.json",
+    "/reports/stage/outage-1-part-3.json",
+  ]) assert.equal((await get(bad)).status, 404, bad);
 });

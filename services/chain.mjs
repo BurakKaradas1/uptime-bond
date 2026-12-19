@@ -263,15 +263,16 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
     }
   }
 
-  async function send(functionName, args, giveUp) {
+  // target: { address, abi, functionName, args }, the UptimeBond or another contract the server wallet writes to.
+  async function send(target, giveUp) {
     try {
       // The simulation costs no gas and gives the contract's own error name.
-      await publicClient.simulateContract({ address, abi: ABI, functionName, args, account });
-      const gas = await publicClient.estimateContractGas({ address, abi: ABI, functionName, args, account });
+      await publicClient.simulateContract({ ...target, account });
+      const gas = await publicClient.estimateContractGas({ ...target, account });
       // Count only mined transactions: if an earlier one is stuck, this one takes its place (with a higher
       // fee) instead of waiting behind it. Both are safe to lose or repeat, because the contract skips what is already done.
       const nonce = Math.max(nextNonce, await minedCount());
-      const sent = await broadcast({ address, abi: ABI, functionName, args, gas: (gas * 12n) / 10n }, nonce);
+      const sent = await broadcast({ ...target, gas: (gas * 12n) / 10n }, nonce);
       const { hash } = sent;
       const receipt = await waitMined({ ...sent, giveUp });
       if (!receipt) return { hash, block: null };
@@ -284,14 +285,24 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
     }
   }
   let queue = Promise.resolve();
-  const write = (functionName, args, giveUp) => {
-    const job = queue.then(() => send(functionName, args, giveUp));
+  const enqueue = (target, giveUp) => {
+    const job = queue.then(() => send(target, giveUp));
     queue = job.catch(() => {});
     return job;
   };
+  const write = (functionName, args, giveUp) => enqueue({ address, abi: ABI, functionName, args }, giveUp);
 
   return {
     account: account.address,
+    publicClient,
+    /**
+     * Any contract call from the server wallet (ReportLog, WitnessLog), in the same queue as the payments, so
+     * the two never fight over a nonce. Resolves to the hash once mined; the error message ends with the
+     * contract's error name when known, such as "AlreadyPublished()".
+     */
+    writeContract: (target) => enqueue(target).then(({ hash }) => hash, (error) => {
+      throw Object.assign(new Error(error.reason ? `${error.message} ${error.reason}()` : error.message), { reason: error.reason });
+    }),
     server: () => read("server"),
     capacity: () => read("MAX_CUSTOMERS"),
     customerCount: () => read("customerCount"),
@@ -324,7 +335,10 @@ export function readSettings(env, deployments) {
   const deployment = deployments[BOND_ENV];
   if (!deployment?.uptimeBond) throw new Error(`deployments.json has no ${BOND_ENV} contract.`);
   if (!Number.isSafeInteger(deployment.block)) throw new Error(`deployments.json has no block for the ${BOND_ENV} contract.`);
-  return { name: BOND_ENV, rpcUrl: RPC_URL, privateKey: PRIVATE_KEY, address: deployment.uptimeBond, chainId: deployment.chainId, block: deployment.block };
+  return {
+    name: BOND_ENV, rpcUrl: RPC_URL, privateKey: PRIVATE_KEY, address: deployment.uptimeBond, chainId: deployment.chainId, block: deployment.block,
+    witnessLog: deployment.witnessLog ?? null,
+  };
 }
 
 /** Settings for the programs: .env and deployments.json at the repo root. */
