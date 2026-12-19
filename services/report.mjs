@@ -4,10 +4,10 @@
 //
 // The report holds no IP address and no device data. Customers appear by cafe name only.
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getAddress, isAddress, parseAbi, verifyMessage } from "viem";
+import { decodeAbiParameters, getAddress, getContractAddress, isAddress, parseAbi, parseAbiParameters, verifyMessage } from "viem";
 
 export const REPORT_VERSION = 1;
 export const BEFORE_MS = 5 * 60_000;
@@ -16,6 +16,8 @@ export const AFTER_MS = 5 * 60_000;
 export const GAP_MS = 5_000;
 /** Monad's public RPC refused a 1000-block eth_getLogs and took 90; logs are read in pieces this size. */
 export const LOG_CHUNK_BLOCKS = 90;
+/** Part 2 is built this long after its window ends, so a node a few blocks behind has caught up. */
+export const PART_2_DELAY_MS = 15_000;
 /** Start reading logs a few blocks before the one whose time matches the opening, in case several share a second. */
 const OPEN_MARGIN_BLOCKS = 20n;
 const ZERO_HASH = `0x${"0".repeat(64)}`;
@@ -124,7 +126,8 @@ export function findGaps(times, { from, to }, gapMs = GAP_MS) {
  *   so anyone can check the signatures again. Counts and gaps use each orderId once, because a watcher resends
  *   a batch it got no answer for. Malformed, unsigned, wrongly signed and non-watcher batches are left out
  *   and counted by reason.
- * - watcherAddresses: the contract's watchers; a batch from any other address is refused. Omit only in tests.
+ * - watcherAddresses: the contract's watchers; a batch from any other address is refused, and each of them gets
+ *   a row even when it sent nothing (then its whole window is a gap). Omit only in tests.
  * - chainEvents: from fetchChainEvents().
  * - companyLog: optional [{ at, text }], shown with the label "firma beyanı".
  * - names: optional { address: cafeName } so customers show by cafe name only.
@@ -167,6 +170,12 @@ export async function buildReport({
     const key = getAddress(batch.watcher);
     if (!byWatcher.has(key)) byWatcher.set(key, []);
     byWatcher.get(key).push({ checks: batch.checks, signature: batch.signature });
+  }
+
+  // A watcher that sent nothing at all still gets its row: its silence is part of the report.
+  for (const a of watcherAddresses ?? []) {
+    const key = getAddress(a);
+    if (!byWatcher.has(key)) byWatcher.set(key, []);
   }
 
   const watchers = [...byWatcher.entries()]
@@ -214,7 +223,7 @@ export async function buildReport({
     watchers,
     rejectedBatches: rejected.malformed + rejected.notWatcher + rejected.badSignature,
     rejected,
-    missingWatchers: watchers.length === 0 ? "kayıt yok" : null,
+    missingWatchers: watchers.every((w) => w.checks === 0) ? "kayıt yok" : null,
     chain,
     // Part 2 says whether the service came back by the end of the window ("düzelmedi" otherwise).
     recovered: chainEvents.some((e) => e.type === "RecoveryConfirmed" && e.at <= window.to),
@@ -297,10 +306,35 @@ export async function fetchChainEvents({ publicClient, uptimeBond, fromBlock, ou
     if (pauseMs) await sleep(pauseMs); // the public RPC allows about 20 requests a second, shared with others
     if (part !== null && logs.some((l) => l.eventName === "OutageDecided")) {
       const paidAt = payoutDoneAtFrom(await toEvents(logs));
-      if (paidAt !== null && (await timeOf(to)) >= paidAt + (part === 2 ? AFTER_MS : 0)) break;
+      if (paidAt !== null && (await timeOf(to)) >= paidAt + (part === 2 ? AFTER_MS : 0)) return toEvents(logs);
+    }
+  }
+  if (part === 2) {
+    // The node may be a few blocks behind: a part 2 read before the chain reaches its window end would miss the
+    // last events (and maybe the recovery). Throw, so the scheduler tries again a little later.
+    const paidAt = payoutDoneAtFrom(await toEvents(logs));
+    if (paidAt !== null && (await timeOf(latest)) < paidAt + AFTER_MS) {
+      throw new Error(`the chain has not reached the end of part 2 yet (block ${latest})`);
     }
   }
   return toEvents(logs);
+}
+
+/**
+ * The three watchers fixed in the UptimeBond constructor, read from its deployment transaction: the contract keeps
+ * them private and the list never changes. The deployment is found in deployment.block by sender and nonce.
+ */
+export async function watchersFromDeployment({ publicClient, uptimeBond, block }) {
+  const { transactions } = await publicClient.getBlock({ blockNumber: BigInt(block), includeTransactions: true });
+  const tx = transactions.find(
+    (t) => t.to == null && getContractAddress({ from: t.from, nonce: BigInt(t.nonce) }).toLowerCase() === uptimeBond.toLowerCase(),
+  );
+  if (!tx) throw new Error(`no deployment of ${uptimeBond} in block ${block}`);
+  // constructor(address server, address[] watchers, uint256 payoutEach, uint256 slashAmount): the encoded
+  // arguments are the last 8 words of the input (4 head words, the array length and 3 addresses).
+  const args = `0x${tx.input.slice(-8 * 64)}`;
+  const [, watchers] = decodeAbiParameters(parseAbiParameters("address, address[], uint256, uint256"), args);
+  return watchers.map((w) => getAddress(w));
 }
 
 /** The fingerprint already on chain for this part, or null. */
@@ -317,52 +351,76 @@ export async function readPublishedHash({ publicClient, reportLog, uptimeBond, o
 export const reportFileName = (outageId, part) => `outage-${outageId}-part-${part}.json`;
 const isAlreadyPublished = (error) => /AlreadyPublished/.test(`${error?.shortMessage ?? ""} ${error?.message ?? ""}`);
 
+const exists = (file) => access(file).then(() => true, () => false);
+/** Where a file waits until the chain accepts its hash: named by that hash, so a later run can still find it. */
+const pendingName = (file, hash) => `${file}.${hash.slice(2, 18)}.pending`;
+
 /**
- * Publishes one part. A part already on chain is never touched again: neither its file nor the chain.
- * The new file is written under a temporary name and moved into place only after the chain accepted its hash,
- * so the published file always matches the fingerprint. Without a wallet nothing goes on chain and the file
- * gets an ".unpublished" name, so it can never be mistaken for a published one.
+ * A part already on chain whose file is missing: an earlier run sent the hash but stopped before moving the file
+ * into place (an RPC error while waiting for the receipt, a restart). Its file waits under the hash's name.
  */
-export async function publishReport({ report, dir, walletClient = null, publicClient = null, reportLog = null }) {
+async function adoptPending(file, onchain) {
+  if (await exists(file)) return true;
+  const pending = pendingName(file, onchain);
+  if (!(await exists(pending))) return false;
+  if (hashReport(await readFile(pending)) !== onchain) return false;
+  await rename(pending, file);
+  return true;
+}
+
+/**
+ * Publishes one part. A part already on chain is never rewritten: its file is kept, or moved into place from where
+ * an interrupted run left it. The new file waits under a name made from its hash and moves into place only after
+ * the chain accepted that hash, so the published file always matches the fingerprint; if sending fails it stays
+ * there for the next run. Without a way to send, the file gets an ".unpublished" name instead.
+ *
+ * Sending: pass `write` to use the server's own transaction queue (the publisher is the server wallet, and two
+ * senders on one wallet fight over nonces). It takes { address, abi, functionName, args } and must resolve only
+ * once the transaction is mined successfully (to its hash, or to { hash }), and throw otherwise. walletClient is
+ * for a wallet nothing else uses, such as the command line below.
+ */
+export async function publishReport({ report, dir, write = null, walletClient = null, publicClient = null, reportLog = null }) {
   await mkdir(dir, { recursive: true });
   const file = path.join(dir, reportFileName(report.outageId, report.part));
   const key = { publicClient, reportLog, uptimeBond: report.uptimeBond, outageId: report.outageId, part: report.part };
+  const already = async (onchain) => ({ file, hash: onchain, tx: null, alreadyPublished: true, fileMissing: !(await adoptPending(file, onchain)) });
 
   if (publicClient && reportLog) {
     const onchain = await readPublishedHash(key);
-    if (onchain) return { file, hash: onchain, tx: null, alreadyPublished: true };
+    if (onchain) return already(onchain);
   }
 
   const bytes = serializeReport(report);
   const hash = hashReport(bytes);
-  if (!walletClient || !reportLog) {
+  if ((!write && !walletClient) || !reportLog) {
     const draft = file.replace(/\.json$/, ".unpublished.json");
     await writeFile(draft, bytes);
     return { file: draft, hash, tx: null, alreadyPublished: false };
   }
 
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, bytes);
+  const pending = pendingName(file, hash);
+  await writeFile(pending, bytes);
+  const call = { address: reportLog, abi: REPORT_LOG_ABI, functionName: "publish", args: [report.uptimeBond, BigInt(report.outageId), report.part, hash] };
+  let tx;
   try {
-    const tx = await walletClient.writeContract({
-      address: reportLog,
-      abi: REPORT_LOG_ABI,
-      functionName: "publish",
-      args: [report.uptimeBond, BigInt(report.outageId), report.part, hash],
-    });
-    const receipt = await publicClient.waitForTransactionReceipt({ hash: tx });
-    if (receipt.status !== "success") throw new Error(`publish ${tx} reverted`);
-    await rename(tmp, file);
-    return { file, hash, tx, alreadyPublished: false };
-  } catch (error) {
-    await rm(tmp, { force: true });
-    if (isAlreadyPublished(error)) {
-      // Someone (an earlier run) won the slot between our read and our write: keep its file as it is.
-      const onchain = await readPublishedHash(key);
-      return { file, hash: onchain, tx: null, alreadyPublished: true };
+    if (write) {
+      const sent = await write(call);
+      tx = typeof sent === "string" ? sent : sent?.hash ?? null;
+    } else {
+      tx = await walletClient.writeContract(call);
+      const receipt = await publicClient.waitForTransactionReceipt({ hash: tx });
+      if (receipt.status !== "success") throw new Error(`publish ${tx} reverted`);
     }
-    throw error;
+  } catch (error) {
+    // The hash may be on chain anyway (lost answer): keep the waiting file, the next run moves it into place.
+    if (!isAlreadyPublished(error)) throw error;
+    // Another run won the slot between our read and our write.
+    const onchain = await readPublishedHash(key);
+    if (onchain !== hash) await rm(pending, { force: true });
+    return already(onchain);
   }
+  await rename(pending, file);
+  return { file, hash, tx, alreadyPublished: false };
 }
 
 /**
@@ -376,6 +434,7 @@ export function makeReportPublisher({
   env,
   deployment,
   publicClient,
+  write = null,
   walletClient = null,
   reportLog = null,
   dir,
@@ -385,32 +444,18 @@ export function makeReportPublisher({
   now = Date.now,
   pauseMs,
 }) {
-  const watcherCache = new Map();
-  async function contractWatchers(addresses) {
-    const out = [];
-    for (const a of new Set(addresses.map((x) => x.toLowerCase()))) {
-      if (!isAddress(a, { strict: false })) continue;
-      if (!watcherCache.has(a)) {
-        watcherCache.set(
-          a,
-          await publicClient.readContract({
-            address: deployment.uptimeBond,
-            abi: UPTIME_BOND_READ,
-            functionName: "isWatcher",
-            args: [getAddress(a)],
-          }),
-        );
-      }
-      if (watcherCache.get(a)) out.push(a);
-    }
-    return out;
-  }
+  let watchers = null; // fixed at deployment, read once
+  const contractWatchers = async () =>
+    (watchers ??= await watchersFromDeployment({ publicClient, uptimeBond: deployment.uptimeBond, block: deployment.block }));
 
   return async ({ outageId, part, payoutDoneAt }) => {
     const file = path.join(dir, reportFileName(outageId, part));
     if (reportLog) {
       const onchain = await readPublishedHash({ publicClient, reportLog, uptimeBond: deployment.uptimeBond, outageId, part });
-      if (onchain) return { file, hash: onchain, tx: null, alreadyPublished: true, payoutDoneAt };
+      if (onchain) {
+        const fileMissing = !(await adoptPending(file, onchain));
+        return { file, hash: onchain, tx: null, alreadyPublished: true, fileMissing, payoutDoneAt };
+      }
     }
     const chainEvents = await fetchChainEvents({
       publicClient,
@@ -426,9 +471,6 @@ export function makeReportPublisher({
     if (payoutDoneAt == null) throw new Error(`outage ${outageId} has no finished payout on chain yet`);
 
     const watcherLogs = await getWatcherLogs();
-    const candidates = (Array.isArray(watcherLogs) ? watcherLogs : [])
-      .map((b) => b?.watcher)
-      .filter((w) => typeof w === "string");
     const report = await buildReport({
       env,
       chainId: deployment.chainId,
@@ -439,12 +481,12 @@ export function makeReportPublisher({
       payoutDoneAt,
       generatedAt: now(),
       watcherLogs,
-      watcherAddresses: await contractWatchers(candidates),
+      watcherAddresses: await contractWatchers(),
       chainEvents,
       companyLog: await getCompanyLog(),
       names: await getNames(),
     });
-    const result = await publishReport({ report, dir, walletClient, publicClient, reportLog });
+    const result = await publishReport({ report, dir, write, walletClient, publicClient, reportLog });
     return { ...result, payoutDoneAt };
   };
 }
@@ -479,7 +521,7 @@ export function createReportScheduler({
           const result = await publish({ outageId, part, payoutDoneAt });
           log(
             result.alreadyPublished
-              ? `report ${key} already on chain: ${result.hash}`
+              ? `report ${key} already on chain: ${result.hash}${result.fileMissing ? " (its file is missing here)" : ""}`
               : `report ${key} published: ${result.hash}${result.tx ? ` (${result.tx})` : ""}`,
           );
           results.set(key, result);
@@ -502,7 +544,8 @@ export function createReportScheduler({
       const at = payoutDoneAt ?? first?.payoutDoneAt;
       if (at != null) {
         secondScheduled.add(id);
-        setTimer(() => run(id, 2, at), Math.max(0, at + AFTER_MS - now()));
+        // A little after the window end, so the chain has usually reached it (part 2 throws and retries if not).
+        setTimer(() => run(id, 2, at), Math.max(0, at + AFTER_MS + PART_2_DELAY_MS - now()));
       }
     }
     return first;

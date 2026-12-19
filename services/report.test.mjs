@@ -3,10 +3,12 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { encodeAbiParameters, getContractAddress, parseAbiParameters } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
   AFTER_MS,
   LOG_CHUNK_BLOCKS,
+  PART_2_DELAY_MS,
   buildReport,
   createReportScheduler,
   findGaps,
@@ -225,7 +227,20 @@ test("payout end time comes from the chain: last payment, or the decision when n
  * A small fake chain. Block n has timestamp OPENED/1000 + (n - 1000) seconds. It records every getContractEvents
  * range, refuses ranges over LOG_CHUNK_BLOCKS like Monad's public RPC, and runs a fake ReportLog.
  */
-function fakeChain({ events = [], watchers = [], latest = 1300n, deployBlock = 1n, failPublish = 0 } = {}) {
+const DEPLOYER = "0x00000000000000000000000000000000000dE910";
+const DEPLOYED_BOND = getContractAddress({ from: DEPLOYER, nonce: 7n });
+const SOME_SERVER = "0x0000000000000000000000000000000000005e57";
+/** A deployment transaction like the real one: bytecode, then the encoded constructor arguments. */
+function deploymentTx(watchers) {
+  const args = encodeAbiParameters(parseAbiParameters("address, address[], uint256, uint256"), [SOME_SERVER, watchers, 5n, 10n]);
+  return [
+    { to: "0x0000000000000000000000000000000000000001", from: DEPLOYER, nonce: 6, input: "0x1234" },
+    { to: null, from: DEPLOYER, nonce: 7, input: `0x6080604052${args.slice(2)}` },
+  ];
+}
+
+function fakeChain({ events = [], watchers = [], latest = 1300n, deployBlock = 1n, failPublish = 0, contractWatchers = null } = {}) {
+  const deployedWatchers = contractWatchers ?? [...watchers, ...["0x00000000000000000000000000000000000000f1", "0x00000000000000000000000000000000000000f2", "0x00000000000000000000000000000000000000f3"]].slice(0, 3);
   const ts = (n) => BigInt(OPENED / 1000) + n - 1000n;
   const hashes = new Map();
   const chain = {
@@ -234,7 +249,8 @@ function fakeChain({ events = [], watchers = [], latest = 1300n, deployBlock = 1
     async getBlockNumber() {
       return latest;
     },
-    async getBlock({ blockNumber }) {
+    async getBlock({ blockNumber, includeTransactions }) {
+      if (includeTransactions) return { timestamp: ts(blockNumber), transactions: blockNumber === deployBlock ? deploymentTx(deployedWatchers) : [] };
       return { timestamp: ts(blockNumber) };
     },
     async getContractEvents({ args, fromBlock, toBlock }) {
@@ -284,7 +300,7 @@ function outageEvents(w) {
   ];
 }
 
-const deployment = (chain) => ({ chainId: 10143, uptimeBond: BOND, block: Number(chain.deployBlock) });
+const deployment = (chain) => ({ chainId: 10143, uptimeBond: DEPLOYED_BOND, block: Number(chain.deployBlock) });
 
 test("review: events are read in pieces the RPC accepts, starting near the opening, not at deployment", async () => {
   const w1 = privateKeyToAccount(generatePrivateKey());
@@ -313,7 +329,7 @@ test("reading stops at the end of the part's window instead of the latest block"
   });
 });
 
-test("review: the publisher keeps only batches from the contract's watchers", async () => {
+test("review: the publisher keeps only batches from the contract's watchers, read from its deployment", async () => {
   const w1 = privateKeyToAccount(generatePrivateKey());
   const stranger = privateKeyToAccount(generatePrivateKey());
   const chain = fakeChain({ events: outageEvents(w1.address), watchers: [w1.address] });
@@ -332,7 +348,10 @@ test("review: the publisher keeps only batches from the contract's watchers", as
     });
     const result = await publish({ outageId: 1, part: 1 });
     const report = JSON.parse(await readFile(result.file, "utf8"));
-    assert.deepEqual(report.watchers.map((w) => w.watcher), [w1.address]);
+    // All three watchers from the constructor, the stranger left out.
+    assert.equal(report.watchers.length, 3);
+    assert.ok(!report.watchers.some((w) => w.watcher === stranger.address));
+    assert.equal(report.watchers.find((w) => w.watcher === w1.address).checks, 3);
     assert.equal(report.rejected.notWatcher, 1);
     assert.equal(report.chain.find((e) => e.type === "Paid").customer, "Mavi Fincan 12");
   });
@@ -432,7 +451,7 @@ test("scheduler: part 1 at once, part 2 five minutes after the payout, each once
   await scheduler.onPayoutDone(1n); // seen again on the next poll
   assert.deepEqual(calls, [{ outageId: 1, part: 1, payoutDoneAt: undefined }]);
   assert.equal(timers.length, 1);
-  assert.equal(timers[0].ms, AFTER_MS - 10_000);
+  assert.equal(timers[0].ms, AFTER_MS + PART_2_DELAY_MS - 10_000);
   await timers[0].fn();
   assert.deepEqual(calls.at(-1), { outageId: 1, part: 2, payoutDoneAt: PAID });
 });
@@ -478,4 +497,82 @@ test("scheduler: an already published part is not sent again", async () => {
   });
   await scheduler.onPayoutDone(7);
   assert.match(lines[0], /already on chain/);
+});
+
+// ------------------------------------------------------------------------------- second review
+
+test("review 2: a watcher that sent nothing has a row whose whole window is a gap", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const silent = "0x00000000000000000000000000000000000000f2";
+  const { input } = await sampleInput();
+  const report = await buildReport({
+    ...input,
+    watcherLogs: [await signedBatch(w1, checks(OPENED - 300_000, PAID))],
+    watcherAddresses: [w1.address, silent],
+  });
+  const row = report.watchers.find((w) => w.watcher.toLowerCase() === silent);
+  assert.equal(row.checks, 0);
+  assert.deepEqual(row.gaps, [report.window]);
+  assert.equal(report.missingWatchers, null);
+  const none = await buildReport({ ...input, watcherLogs: [], watcherAddresses: [w1.address, silent] });
+  assert.equal(none.watchers.length, 2);
+  assert.equal(none.missingWatchers, "kayıt yok");
+});
+
+test("review 2: the hash reached the chain but the answer was lost: the next run moves the file into place", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const chain = fakeChain({ events: outageEvents(w1.address) });
+  let lose = true;
+  const write = async (call) => {
+    const tx = await chain.wallet.writeContract(call);
+    if (lose) {
+      lose = false;
+      throw new Error("429 Too Many Requests"); // mined, but the receipt never came back
+    }
+    return tx;
+  };
+  await withDir(async (dir) => {
+    const publish = makeReportPublisher({ env: "stage", deployment: deployment(chain), publicClient: chain, write, reportLog: REPORT_LOG, dir, pauseMs: 0 });
+    await assert.rejects(publish({ outageId: 1, part: 1 }), /429/);
+    const left = await readdir(dir);
+    assert.equal(left.length, 1);
+    assert.match(left[0], /^outage-1-part-1\.json\.[0-9a-f]{16}\.pending$/);
+
+    const again = await publish({ outageId: 1, part: 1 });
+    assert.equal(again.alreadyPublished, true);
+    assert.equal(again.fileMissing, false);
+    assert.deepEqual(await readdir(dir), ["outage-1-part-1.json"]);
+    assert.equal(hashReport(await readFile(again.file)), again.hash);
+    assert.equal(chain.published.length, 1);
+  });
+});
+
+test("review 2: with a write function the publisher sends through it, not through its own wallet", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const chain = fakeChain({ events: outageEvents(w1.address) });
+  const calls = [];
+  const write = async (call) => {
+    calls.push(call);
+    return { hash: await chain.wallet.writeContract(call), block: 1n }; // chain.mjs answers with an object
+  };
+  await withDir(async (dir) => {
+    const publish = makeReportPublisher({ env: "stage", deployment: deployment(chain), publicClient: chain, write, reportLog: REPORT_LOG, dir, pauseMs: 0 });
+    const result = await publish({ outageId: 1, part: 1 });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].functionName, "publish");
+    assert.equal(calls[0].address, REPORT_LOG);
+    assert.equal(calls[0].args[0], DEPLOYED_BOND);
+    assert.equal(result.tx, "0xtx1");
+  });
+});
+
+test("review 2: part 2 is refused while the chain has not reached its window end", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  // Paid at block 1020; part 2 ends five minutes later at block 1320, but the node only knows 1200.
+  const chain = fakeChain({ events: outageEvents(w1.address), latest: 1200n });
+  await withDir(async (dir) => {
+    const publish = makeReportPublisher({ env: "stage", deployment: deployment(chain), publicClient: chain, dir, pauseMs: 0 });
+    await assert.rejects(publish({ outageId: 1, part: 2 }), /not reached the end of part 2/);
+    await publish({ outageId: 1, part: 1 }); // part 1 ends at the payout, which the node has
+  });
 });

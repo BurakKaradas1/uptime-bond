@@ -4,7 +4,7 @@
     "https://monad-testnet.drpc.org",
     "https://rpc.ankr.com/monad_testnet"
   ],
-  "reportLog": "0xf016a68371764A0E3d195a12A788f1497541Cd79",
+  "reportLog": "0x6eCf2e064D7482B0FaA1941c203B36b9eef2f2F0",
   "bonds": {
     "rehearsal": "0x96AE312b046A605873a88c2e0eA1A3aEC8f38B25",
     "stage": null

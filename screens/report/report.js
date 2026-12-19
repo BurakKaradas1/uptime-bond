@@ -198,6 +198,13 @@ async function main() {
     return verdict("bad", "Rapor okunamadı", "Dosya geçerli bir rapor değil.");
   }
 
+  // Opened by number: the file must be the one the address asks for, not another valid report.
+  if (params.get("src") === null) {
+    const asked = { env: params.get("env") ?? "stage", outageId: Number(params.get("outage")), part: Number(params.get("part")) };
+    if (report.env !== asked.env || report.outageId !== asked.outageId || report.part !== asked.part) {
+      return verdict("bad", "Yanlış rapor", "Dosya, adreste istenen kesintiye veya parçaya ait değil.");
+    }
+  }
   if (!/^0x[0-9a-fA-F]{40}$/.test(report.uptimeBond ?? "")) return verdict("bad", "Rapor okunamadı", "Dosyada kontrat adresi yok.");
   const env = envOf(config, report.uptimeBond);
   if (!env) return verdict("bad", "Bilinmeyen kontrat", "Bu rapor bizim prova veya sahne kontratımıza ait değil.");
