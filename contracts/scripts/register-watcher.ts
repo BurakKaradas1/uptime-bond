@@ -9,7 +9,11 @@ async function main() {
   const [watcher] = await hre.viem.getWalletClients();
   const me = watcher.account.address;
   if (!(await bond.read.isWatcher([me]))) throw new Error(`${me} is not one of this contract's watchers`);
-  if ((await bond.read.lockUntil()) === 0n) throw new Error("The company has not funded the bond yet; run fund.ts first");
+  const lockUntil = await bond.read.lockUntil();
+  const registered = (await bond.read.watcherUnlockAt([me])) !== 0n;
+  if (!registered && lockUntil <= BigInt(Math.floor(Date.now() / 1000))) {
+    throw new Error("No running bond lock. The company must run fund.ts first; then the watchers register.");
+  }
 
   const needed = await bond.read.minWatcherStake();
   const have = await bond.read.watcherStake([me]);

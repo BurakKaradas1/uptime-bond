@@ -26,6 +26,7 @@ async function main() {
   writeDeployment(env, { chainId, uptimeBond: contract.address, block: Number(receipt.blockNumber) });
   console.log(`Deployed: ${link("address", contract.address)} (block ${receipt.blockNumber}, gas ${receipt.gasUsed})`);
   console.log(`deployments.json: ${env} updated`);
+  console.log("Next: the company runs fund.ts, then each watcher runs register-watcher.ts (in this order).");
 
   if (chainId !== CHAIN_ID) return; // local test chain: nothing to verify
   try {
