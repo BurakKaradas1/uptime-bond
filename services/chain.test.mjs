@@ -253,6 +253,35 @@ test("registrations wait while an outage is open or unpaid", async () => {
   assert.equal(registry.waiting().length, 0);
 });
 
+test("registrations also wait while an expired outage cannot be closed yet", async () => {
+  const contract = fakeContract();
+  contract.customers.push(addr(50));
+  contract.open(61);
+  contract.fail.closeExpired = [Object.assign(new Error("reverted"), { reason: "NotExpired" })]; // our clock is ahead
+  const registry = registryWith(2);
+  const w = worker(contract, registry);
+  await w.tick();
+  assert.equal(count(contract, "registerBatch"), 0);
+  await w.tick();
+  assert.deepEqual(contract.sent.map(([name]) => name), ["closeExpired", "registerBatch"]);
+});
+
+test("registrations wait when the open outage cannot be read", async () => {
+  const contract = fakeContract();
+  contract.customers.push(addr(50));
+  contract.open();
+  const getOutage = contract.getOutage;
+  let broken = true;
+  contract.getOutage = async (id) => { if (broken) throw new Error("rpc down"); return getOutage(id); };
+  const w = worker(contract, registryWith(2));
+  await w.tick(); await w.tick();
+  assert.equal(count(contract, "registerBatch"), 0);
+  broken = false;
+  contract.decide();
+  await w.tick();
+  assert.deepEqual(contract.sent.map(([name]) => name), ["payBatch", "registerBatch"]);
+});
+
 test("a stuck registration does not hold back the payment of a new outage", async () => {
   const contract = fakeContract();
   contract.customers.push(addr(50));
@@ -454,6 +483,26 @@ test("another send error is not answered with a higher fee", async (t) => {
   await assert.rejects(node.connect(key).registerBatch([addr(1)]));
   await assert.rejects(node.connect(key).payBatch(1n, 25n));
   assert.equal(node.refused, 1);
+});
+
+test("a transaction that is never mined does not make the fee grow without end", async (t) => {
+  const node = await fakeNode(t);
+  const contract = node.connect(generatePrivateKey());
+  node.mining = false;
+  let capped = null;
+  for (let i = 0; i < 12 && !capped; i++) {
+    await contract.registerBatch([addr(1)]).catch((error) => { if (/more than 4x/.test(error.message)) capped = error; });
+  }
+  assert.ok(capped, "the fee was raised on every try");
+  const fees = node.accepted.map((tx) => tx.maxFeePerGas);
+  assert.ok(fees.length > 1);
+  assert.ok(fees.at(-1) <= fees[0] * 4n, `last fee ${fees.at(-1)}, first ${fees[0]}`);
+  // Once the waiting one is mined, the next transaction goes out at the normal fee.
+  node.mined.push(node.pool);
+  node.pool = null;
+  node.mining = true;
+  await contract.payBatch(1n, 25n);
+  assert.equal(node.mined.at(-1).maxFeePerGas, fees[0]);
 });
 
 test("refuses to start without complete settings and never shows the key", () => {
