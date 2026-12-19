@@ -3,15 +3,19 @@ import { createServer } from "node:http";
 import { after, before, beforeEach, test } from "node:test";
 import { verifyMessage } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { Status, createWatcher } from "./watcher.mjs";
+import { Status, connectContract, createWatcher, hideSecret, parseInternetChecks } from "./watcher.mjs";
 
 // --- A fake order system whose behaviour the test switches.
 let mode = "up";
+let menuUp = true;
+let strictMenu = false; // when on, only items from the menu are accepted, like the real order system
+let MENU = [{ id: "latte", name: "Latte", price: 110 }];
 const received = [];
 const orders = createServer((req, res) => {
   if (req.url === "/menu") {
+    if (!menuUp) { res.writeHead(503); return res.end("{}"); }
     res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify([{ id: "latte", name: "Latte", price: 110 }]));
+    return res.end(JSON.stringify(MENU));
   }
   let body = "";
   req.on("data", (c) => { body += c; });
@@ -21,6 +25,7 @@ const orders = createServer((req, res) => {
     if (mode === "reset") return req.socket.destroy();
     if (mode === "slow") return setTimeout(() => res.end("{}"), 300);
     if (mode === "error") { res.writeHead(503); return res.end("{}"); }
+    if (strictMenu && !MENU.some((m) => m.id === order.item)) { res.writeHead(400); return res.end("{}"); }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ orderId: mode === "mismatch" ? crypto.randomUUID() : order.orderId, status: "accepted" }));
   });
@@ -32,12 +37,13 @@ after(() => orders.close());
 // --- A fake chain that follows the UptimeBond voting rules.
 let t;
 const now = () => t;
+const err = (reason, extra = {}) => Object.assign(new Error(reason), { reason }, extra);
 function fakeChain() {
-  const chain = { next: 1n, outages: new Map(), votes: new Map(), recoveries: new Map(), reads: 0, calls: [] };
-  const err = (reason) => Object.assign(new Error(reason), { reason });
+  const chain = { next: 1n, outages: new Map(), votes: new Map(), recoveries: new Map(), reads: 0, calls: [], beforeRead: null };
+  const readHook = async () => { chain.reads++; if (chain.beforeRead) await chain.beforeRead(); };
   chain.as = (who) => ({
-    async nextOutageId() { chain.reads++; return chain.next; },
-    async getOutage(id) { chain.reads++; return { ...(chain.outages.get(id) ?? { status: 0, recovered: false, openedAt: 0n }) }; },
+    async nextOutageId() { await readHook(); return chain.next; },
+    async getOutage(id) { return { ...(chain.outages.get(id) ?? { status: 0, recovered: false, openedAt: 0n }) }; },
     async vote(id, isDown) {
       chain.calls.push({ who, fn: "vote", id, isDown });
       const nowS = BigInt(Math.floor(t / 1000));
@@ -90,15 +96,25 @@ function watcher(chain, who = "a", extra = {}) {
     ...extra,
   });
 }
-// One check per simulated second.
+// One check per simulated second; chain work is awaited so the tests stay in step.
 async function ticks(w, n) {
   const out = [];
-  for (let i = 0; i < n; i++) { out.push(await w.tick()); t += 1000; }
+  for (let i = 0; i < n; i++) { out.push(await w.tick()); await w.settle(); t += 1000; }
   return out;
 }
-const votes = (chain) => chain.calls.filter((c) => c.fn === "vote");
+async function together(list, n) {
+  for (let i = 0; i < n; i++) {
+    await Promise.all(list.map((w) => w.tick()));
+    await Promise.all(list.map((w) => w.settle()));
+    t += 1000;
+  }
+}
+const votes = (chain, who) => chain.calls.filter((c) => c.fn === "vote" && (!who || c.who === who));
+const recoveries = (chain) => chain.calls.filter((c) => c.fn === "confirmRecovery");
 
-beforeEach(() => { mode = "up"; received.length = 0; internet = true; t = 1_797_700_000_000; });
+beforeEach(() => {
+  mode = "up"; menuUp = true; strictMenu = false; MENU = [{ id: "latte", name: "Latte", price: 110 }]; received.length = 0; internet = true; t = 1_797_700_000_000;
+});
 
 test("each check is an ordinary order with a fresh orderId that must come back", async () => {
   const w = watcher(fakeChain());
@@ -118,7 +134,7 @@ test("a wrong orderId, an error, a timeout or a closed connection is a failure",
     mode = m;
     const [r] = await ticks(w, 1);
     assert.equal(r.ok, false, m);
-    if (r.reason !== "no-internet") assert.equal(r.reason, reason, m);
+    assert.equal(r.reason, reason, m);
   }
 });
 
@@ -134,14 +150,14 @@ test("one failure does not vote, the second opens a new outage, later failures d
   assert.equal(votes(chain).length, 1);
 });
 
-test("does not vote when its own internet is broken, and says so", async () => {
+test("does not vote when its own internet is broken, and says so in its log", async () => {
   const chain = fakeChain();
   const w = watcher(chain);
   internet = false;
   mode = "reset";
-  const [, second] = await ticks(w, 2);
+  await ticks(w, 2);
   assert.equal(votes(chain).length, 0);
-  assert.equal(second.reason, "no-internet");
+  assert.equal(w.pending.at(-1).reason, "no-internet");
   assert.equal(w.state().offline, true);
 });
 
@@ -151,17 +167,14 @@ test("joins an outage another watcher opened instead of opening a new one", asyn
   const w = watcher(chain);
   mode = "error";
   await ticks(w, 2);
-  assert.deepEqual(votes(chain).filter((v) => v.who === "a").map((v) => v.id), [1n]);
+  assert.deepEqual(votes(chain, "a").map((v) => v.id), [1n]);
   assert.equal(chain.outages.get(1n).status, Status.Down);
 });
 
 test("two watchers voting at the same moment reach a decision without trouble", async () => {
   const chain = fakeChain();
-  const [a, b] = [watcher(chain, "a"), watcher(chain, "b")];
   mode = "error";
-  await Promise.all([a.tick(), b.tick()]);
-  t += 1000;
-  await Promise.all([a.tick(), b.tick()]);
+  await together([watcher(chain, "a"), watcher(chain, "b")], 2);
   assert.equal(chain.next, 2n);
   assert.equal(chain.outages.get(1n).status, Status.Down);
 });
@@ -171,14 +184,14 @@ test("a lost race is read again and voted on at the next poll", async () => {
   const original = chain.as;
   let first = true;
   chain.as = (who) => ({ ...original(who), vote: async (...args) => {
-    if (first) { first = false; throw Object.assign(new Error("WrongOutage"), { reason: "WrongOutage" }); }
+    if (first) { first = false; throw err("WrongOutage"); }
     return original(who).vote(...args);
   } });
-  const retrying = watcher(chain);
+  const w = watcher(chain);
   mode = "error";
-  await ticks(retrying, 2);
+  await ticks(w, 2);
   assert.equal(chain.outages.size, 0);
-  await ticks(retrying, 5);
+  await ticks(w, 5);
   assert.equal(chain.outages.get(1n)?.status, Status.Open);
 });
 
@@ -187,7 +200,27 @@ test("votes up when another watcher says down but orders pass", async () => {
   await chain.as("b").vote(1n, true);
   const w = watcher(chain);
   await ticks(w, 3);
-  assert.deepEqual(votes(chain).filter((v) => v.who === "a").map((v) => v.isDown), [false]);
+  assert.deepEqual(votes(chain, "a").map((v) => v.isDown), [false]);
+});
+
+test("never votes up on an old result: the service fell while the chain was read", async () => {
+  const chain = fakeChain();
+  await chain.as("b").vote(1n, true);
+  const w = watcher(chain);
+  await ticks(w, 1);
+  chain.beforeRead = async () => { mode = "error"; };
+  await ticks(w, 2);
+  assert.deepEqual(votes(chain, "a"), []);
+});
+
+test("never votes down on an old result: the service came back while the chain was read", async () => {
+  const chain = fakeChain();
+  const w = watcher(chain);
+  mode = "error";
+  await ticks(w, 1);
+  chain.beforeRead = async () => { mode = "up"; };
+  await ticks(w, 1);
+  assert.deepEqual(votes(chain, "a"), []);
 });
 
 test("does not reopen again and again after its outage was rejected", async () => {
@@ -198,33 +231,106 @@ test("does not reopen again and again after its outage was rejected", async () =
   await chain.as("b").vote(1n, false);
   await chain.as("c").vote(1n, false);
   await ticks(w, 30);
-  assert.equal(votes(chain).filter((v) => v.who === "a").length, 1);
+  assert.equal(votes(chain, "a").length, 1);
   await ticks(w, 35);
   assert.equal(chain.next, 3n);
+});
+
+test("keeps the wait when the vote went out but its receipt was lost", async () => {
+  const chain = fakeChain();
+  const original = chain.as;
+  chain.as = (who) => ({ ...original(who), vote: async (...args) => {
+    await original(who).vote(...args); // it lands on chain...
+    throw err(undefined, { sent: true }); // ...but the receipt never comes
+  } });
+  const w = watcher(chain);
+  mode = "error";
+  await ticks(w, 2);
+  assert.equal(chain.next, 2n);
+  await original("b").vote(1n, false);
+  await original("c").vote(1n, false);
+  await ticks(w, 30);
+  assert.equal(chain.next, 2n, "no new outage within the wait");
+});
+
+test("opens a second outage at once after a recovered one", async () => {
+  const chain = fakeChain();
+  const [a, b] = [watcher(chain, "a"), watcher(chain, "b")];
+  mode = "error";
+  await together([a, b], 2);
+  mode = "up";
+  await together([a, b], 4);
+  assert.equal(chain.outages.get(1n).recovered, true);
+
+  mode = "error";
+  await ticks(a, 2);
+  assert.equal(chain.next, 3n, "outage 2 opened within 2 seconds");
 });
 
 test("confirms recovery after 3 good checks in a row, once", async () => {
   const chain = fakeChain();
   const [a, b] = [watcher(chain, "a"), watcher(chain, "b")];
   mode = "error";
-  for (let i = 0; i < 2; i++) { await Promise.all([a.tick(), b.tick()]); t += 1000; }
+  await together([a, b], 2);
   assert.equal(chain.outages.get(1n).status, Status.Down);
 
   mode = "up";
   await ticks(a, 2);
-  assert.equal(chain.calls.filter((c) => c.fn === "confirmRecovery").length, 0);
+  assert.equal(recoveries(chain).length, 0);
   await ticks(a, 1);
   await ticks(a, 20);
-  assert.deepEqual(chain.calls.filter((c) => c.fn === "confirmRecovery").map((c) => c.who), ["a"]);
+  assert.deepEqual(recoveries(chain).map((c) => c.who), ["a"]);
   await ticks(b, 3);
   assert.equal(chain.outages.get(1n).recovered, true);
+});
+
+test("a slow chain never stops the checks or their log", { timeout: 5000 }, async () => {
+  const chain = fakeChain();
+  let release;
+  chain.beforeRead = () => new Promise((resolve) => { release = resolve; });
+  const w = watcher(chain);
+  mode = "error";
+  for (let i = 0; i < 5; i++) { await w.tick(); t += 1000; }
+  assert.equal(w.pending.length, 5, "every check is logged at once");
+  assert.equal(chain.reads, 1, "one chain job at a time");
+  chain.beforeRead = null;
+  release();
+  await w.settle();
+});
+
+test("reads the menu again after a failed order, so a menu change is no outage", async () => {
+  strictMenu = true;
+  menuUp = false;
+  const w = watcher(fakeChain(), "a", { chainPollMs: 1e9 });
+  const [first] = await ticks(w, 1);
+  assert.equal(first.ok, false);
+  assert.equal(w.state().menu, null);
+  menuUp = true;
+  await ticks(w, 1); // fails with the old item, then reads the menu
+  const [later] = await ticks(w, 1);
+  assert.equal(later.ok, true);
+  assert.equal(received.at(-1).order.item, "latte");
+});
+
+test("follows a menu that changes after it was read", async () => {
+  strictMenu = true;
+  const chain = fakeChain();
+  const w = watcher(chain);
+  await ticks(w, 2);
+  assert.deepEqual(w.state().menu.map((m) => m.id), ["latte"]);
+  MENU = [{ id: "cay", name: "Çay", price: 25 }];
+  await ticks(w, 1); // fails once with the old item, then reads the menu again
+  const [next] = await ticks(w, 1);
+  assert.equal(next.ok, true);
+  assert.equal(received.at(-1).order.item, "cay");
+  assert.deepEqual(votes(chain), [], "a menu change is no outage");
 });
 
 test("does not read the chain every second", async () => {
   const chain = fakeChain();
   const w = watcher(chain);
   await ticks(w, 20);
-  assert.ok(chain.reads <= 10, `${chain.reads} reads in 20 seconds`);
+  assert.ok(chain.reads <= 6, `${chain.reads} reads in 20 seconds`);
 });
 
 test("sends its checks signed, keeps them when the server is not reachable", async () => {
@@ -246,4 +352,22 @@ test("sends its checks signed, keeps them when the server is not reachable", asy
   assert.equal(body.watcher, account.address);
   assert.equal(body.checks.length, 3);
   assert.ok(await verifyMessage({ address: account.address, message: JSON.stringify(body.checks), signature: body.signature }));
+});
+
+test("INTERNET_CHECKS: empty means the defaults, one address is refused", () => {
+  assert.equal(parseInternetChecks(undefined).length, 2);
+  assert.equal(parseInternetChecks("").length, 2);
+  assert.equal(parseInternetChecks(" , ").length, 2);
+  assert.deepEqual(parseInternetChecks("https://a.test/, https://b.test/"), ["https://a.test/", "https://b.test/"]);
+  assert.throws(() => parseInternetChecks("https://a.test/"), /two/);
+  assert.throws(() => parseInternetChecks("https://a.test/,not a url"));
+});
+
+test("never shows RPC_URL, which may hold an API key", async () => {
+  const rpcUrl = "http://127.0.0.1:9/v1/secret-key-123";
+  assert.equal(hideSecret(`failed: ${rpcUrl}`, rpcUrl), "failed: <RPC_URL>");
+  const error = await connectContract({ rpcUrl, privateKey: generatePrivateKey(), address: "0x0000000000000000000000000000000000000001", chainId: 10143 })
+    .then(() => null, (e) => e);
+  assert.ok(error, "connecting to a closed port fails");
+  assert.ok(!error.message.includes("secret-key-123"), error.message);
 });
