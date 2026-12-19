@@ -161,6 +161,28 @@ test("does not vote when its own internet is broken, and says so in its log", as
   assert.equal(w.state().offline, true);
 });
 
+test("says 'no internet' also when the chain cannot be reached either", async () => {
+  const chain = fakeChain();
+  const lines = [];
+  const w = watcher(chain, "a", { log: (l) => lines.push(l) });
+  internet = false;
+  mode = "reset";
+  // With the whole internet gone, the RPC fails too.
+  chain.beforeRead = async () => { throw new Error("fetch failed"); };
+  await ticks(w, 6);
+  assert.equal(votes(chain).length, 0);
+  assert.ok(w.pending.some((c) => c.reason === "no-internet"), "a signed record says no-internet");
+  assert.equal(w.state().offline, true);
+  assert.ok(lines.some((l) => l.startsWith("bağlantım yok")));
+  // Internet back, service still down: it votes, and records stop saying no-internet.
+  internet = true;
+  chain.beforeRead = null;
+  await ticks(w, 2);
+  assert.equal(votes(chain).length, 1);
+  assert.equal(w.state().offline, false);
+  assert.equal(w.pending.at(-1).reason === "no-internet", false);
+});
+
 test("joins an outage another watcher opened instead of opening a new one", async () => {
   const chain = fakeChain();
   await chain.as("b").vote(1n, true);

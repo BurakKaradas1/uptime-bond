@@ -87,8 +87,9 @@ export function createWatcher({
   }
 
   // A vote is sent only right after a fresh check that agrees with it, never on an older result.
-  async function freshCheck(expectOk) {
-    const online = expectOk ? true : await internetOk();
+  // `online` is passed when the internet was just checked and found broken.
+  async function freshCheck(expectOk, online) {
+    online ??= expectOk ? true : await internetOk();
     const record = await check();
     if (!online && !record.ok) record.reason = "no-internet";
     keep(record);
@@ -136,6 +137,12 @@ export function createWatcher({
   }
 
   async function onDown() {
+    // Own internet first: with it gone the chain read fails too, and the signed record must say why.
+    if (!(await internetOk())) {
+      lastChainRead = now(); // keep the usual pace: no extra checks while offline
+      await freshCheck(false, false);
+      return;
+    }
     const s = await readChain();
     let target;
     if (s.open) {
