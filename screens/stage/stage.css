@@ -95,6 +95,20 @@ body {
   opacity: 1; visibility: visible; transform: none; transition-delay: .12s, .12s, 0s;
 }
 
+/* Small QR in the panel's top right corner whenever the big one is not shown. */
+.miniqr {
+  position: absolute; top: 3.6vh; right: 2vw; z-index: 1; margin: 0;
+  display: flex; flex-direction: column; align-items: center; gap: .5vh;
+  transition: opacity .5s var(--ease), transform .6s var(--ease);
+}
+.miniqr img { width: 6.4vw; height: 6.4vw; }
+.miniqr figcaption { color: var(--muted); font-size: .8vw; font-weight: 500; }
+[data-view=join] .miniqr { opacity: 0; transform: scale(.9); pointer-events: none; }
+/* The QR takes the corner, so the outage number and the watcher rows leave it room. */
+#outage-id { display: none; }
+.watchers-view .panel-head, .payout-view > .label, .count { padding-right: 8vw; }
+.watchers-view .panel-head { min-height: 6.8vw; }
+
 .join-view { align-items: center; justify-content: center; gap: 2.4vh; }
 .join-view img { width: 19.8vw; height: 19.8vw; }
 .address { color: var(--muted); font-size: .95vw; }

@@ -122,7 +122,10 @@ function renderOutage(state) {
   const paying = o && (o.status === "down" || o.status === "recovered");
   const facts = paying ? payoutOf(o) : { noFunds: false, done: false };
   // The right panel: QR while calm, the watchers until money moves, then the payout.
-  const view = document.body.dataset.outage === "none" ? "join" : paying && o.customers > 0 && !facts.noFunds ? "payout" : "watchers";
+  // Once an outage is closed and the service runs again, the hall needs the QR more than the old result.
+  const closedAndUp = o && CLOSED.includes(o.status) && state.service === "up";
+  const view = document.body.dataset.outage === "none" || closedAndUp ? "join"
+    : paying && o.customers > 0 && !facts.noFunds ? "payout" : "watchers";
   document.body.dataset.view = view;
   const dash = state ? "—" : null; // offline: "veri yok", not an empty dash
   $("paid-of").textContent = paying && o.customers != null ? `/ ${o.customers} kafe` : "";
@@ -149,6 +152,7 @@ function renderOutage(state) {
 
 // Feed: new events are queued and shown one by one, so a batch of 30 payments stays readable.
 let lastSeq = -1;
+let paidOutage = null; // the outage whose payments the payout panel lists
 const queue = [];
 function feedItem(f) {
   const li = document.createElement("li");
@@ -179,19 +183,37 @@ function pushFeed(f) {
   list.querySelector(".empty")?.remove();
   list.prepend(feedItem(f));
   while (list.children.length > FEED_SIZE) list.lastChild.remove();
-  if (isPayment(f)) {
+  if (isPayment(f) && paidOutage != null) {
     const paid = $("paidlist");
     paid.prepend(paidItem(f));
     while (paid.children.length > PAID_SIZE) paid.lastChild.remove();
   }
 }
+// Feed events carry no outage number. The current outage's payments are the newest ones, so its
+// o.paid successful payments are the last o.paid "paid" events; failures among them are kept too.
+// Anything older may belong to an earlier outage and is left out.
+function paymentsOf(o, feed) {
+  if (!o || !(o.paid > 0)) return [];
+  const payments = feed.filter(isPayment);
+  let seen = 0, start = 0;
+  for (let i = payments.length - 1; i >= 0; i--) {
+    if (payments[i].type === "paid" && ++seen === o.paid) { start = i; break; }
+  }
+  return payments.slice(start);
+}
 function renderFeed(state) {
   const feed = state?.feed ?? [];
   const list = $("feed");
+  // A new outage (or none) starts the payout list empty. A lost connection changes nothing.
+  if (state) {
+    const id = currentOutage(state)?.id ?? null;
+    if (id !== paidOutage) $("paidlist").replaceChildren();
+    paidOutage = id;
+  }
   if (lastSeq < 0) {
     // First load: show what is there without replaying it.
     list.replaceChildren(...feed.slice(-FEED_SIZE).reverse().map(feedItem));
-    $("paidlist").replaceChildren(...feed.filter(isPayment).slice(-PAID_SIZE).reverse().map(paidItem));
+    $("paidlist").replaceChildren(...paymentsOf(currentOutage(state), feed).slice(-PAID_SIZE).reverse().map(paidItem));
     if (!feed.length) list.innerHTML = `<li class="empty">${state ? "Henüz hareket yok" : "veri yok"}</li>`;
     if (state) lastSeq = feed.reduce((m, f) => Math.max(m, f.seq), 0);
     return;
