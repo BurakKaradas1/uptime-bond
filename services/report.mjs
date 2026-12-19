@@ -454,6 +454,19 @@ export function makeReportPublisher({
       const onchain = await readPublishedHash({ publicClient, reportLog, uptimeBond: deployment.uptimeBond, outageId, part });
       if (onchain) {
         const fileMissing = !(await adoptPending(file, onchain));
+        // The scheduler needs the payout end to time part 2, also when part 1 was published before a restart.
+        if (payoutDoneAt == null) {
+          const events = await fetchChainEvents({
+            publicClient,
+            uptimeBond: deployment.uptimeBond,
+            fromBlock: deployment.block,
+            outageId,
+            part: 1,
+            ...(pauseMs === undefined ? {} : { pauseMs }),
+          });
+          payoutDoneAt = payoutDoneAtFrom(events);
+          if (payoutDoneAt == null) throw new Error(`outage ${outageId} has no finished payout on chain yet`);
+        }
         return { file, hash: onchain, tx: null, alreadyPublished: true, fileMissing, payoutDoneAt };
       }
     }
@@ -545,7 +558,14 @@ export function createReportScheduler({
       if (at != null) {
         secondScheduled.add(id);
         // A little after the window end, so the chain has usually reached it (part 2 throws and retries if not).
-        setTimer(() => run(id, 2, at), Math.max(0, at + AFTER_MS + PART_2_DELAY_MS - now()));
+        // If every try fails, a later onPayoutDone schedules part 2 again.
+        setTimer(
+          () => run(id, 2, at).then((result) => {
+            if (!result) secondScheduled.delete(id);
+            return result;
+          }),
+          Math.max(0, at + AFTER_MS + PART_2_DELAY_MS - now()),
+        );
       }
     }
     return first;

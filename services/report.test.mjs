@@ -576,3 +576,48 @@ test("review 2: part 2 is refused while the chain has not reached its window end
     await publish({ outageId: 1, part: 1 }); // part 1 ends at the payout, which the node has
   });
 });
+
+// -------------------------------------------------------------------------------- third review
+
+test("review 3: after a restart, a part 1 already on chain still gives the payout time for part 2", async () => {
+  const w1 = privateKeyToAccount(generatePrivateKey());
+  const chain = fakeChain({ events: outageEvents(w1.address) });
+  await withDir(async (dir) => {
+    const options = { env: "stage", deployment: deployment(chain), publicClient: chain, walletClient: chain.wallet, reportLog: REPORT_LOG, dir, pauseMs: 0 };
+    await makeReportPublisher(options)({ outageId: 1, part: 1 });
+    // A new server process: a new publisher and scheduler, nothing kept in memory.
+    const timers = [];
+    const scheduler = createReportScheduler({
+      publish: makeReportPublisher(options),
+      log: () => {},
+      now: () => OPENED + 20_000,
+      setTimer: (fn, ms) => timers.push({ fn, ms }),
+    });
+    const first = await scheduler.onPayoutDone(1);
+    assert.equal(first.alreadyPublished, true);
+    assert.equal(first.payoutDoneAt, OPENED + 20_000);
+    assert.equal(timers.length, 1);
+  });
+});
+
+test("review 3: a part 2 whose tries all failed is scheduled again by a later onPayoutDone", async () => {
+  let part2Fails = 3;
+  const timers = [];
+  const scheduler = createReportScheduler({
+    publish: async ({ part }) => {
+      if (part === 2 && part2Fails-- > 0) throw new Error("rpc down");
+      return { hash: `0x${part}`, tx: null, payoutDoneAt: PAID };
+    },
+    log: () => {},
+    now: () => PAID + 10_000,
+    setTimer: (fn, ms) => timers.push({ fn, ms }),
+    wait: async () => {},
+  });
+  await scheduler.onPayoutDone(8);
+  assert.equal(await timers[0].fn(), null); // three tries, all failed
+  await scheduler.onPayoutDone(8);
+  assert.equal(timers.length, 2);
+  assert.equal((await timers[1].fn()).hash, "0x2");
+  await scheduler.onPayoutDone(8);
+  assert.equal(timers.length, 2); // published: not scheduled again
+});
