@@ -300,9 +300,12 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
 export function readSettings(env, deployments) {
   const { BOND_ENV, RPC_URL, PRIVATE_KEY } = env;
   if (BOND_ENV !== "rehearsal" && BOND_ENV !== "stage") throw new Error("BOND_ENV must be rehearsal or stage.");
-  if (!RPC_URL) throw new Error("RPC_URL is missing. Put it in .env.");
+  // contracts/scripts/new-wallets.mjs writes the server wallet to contracts/.env.server, but the server reads the
+  // .env at the repo root.
+  const where = "Put it in the .env at the repo root (copy it from contracts/.env.server).";
+  if (!RPC_URL) throw new Error(`RPC_URL is missing. ${where}`);
   // Never print the value itself.
-  if (!/^0x[0-9a-fA-F]{64}$/.test(PRIVATE_KEY ?? "")) throw new Error("PRIVATE_KEY is missing or not a 0x... key. Put it in .env.");
+  if (!/^0x[0-9a-fA-F]{64}$/.test(PRIVATE_KEY ?? "")) throw new Error(`PRIVATE_KEY is missing or not a 0x... key. ${where}`);
   const deployment = deployments[BOND_ENV];
   if (!deployment?.uptimeBond) throw new Error(`deployments.json has no ${BOND_ENV} contract.`);
   return { name: BOND_ENV, rpcUrl: RPC_URL, privateKey: PRIVATE_KEY, address: deployment.uptimeBond, chainId: deployment.chainId };
