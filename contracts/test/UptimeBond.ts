@@ -1,0 +1,389 @@
+import { loadFixture, time } from "@nomicfoundation/hardhat-toolbox-viem/network-helpers";
+import { expect } from "chai";
+import hre from "hardhat";
+import { getAddress, parseEther, zeroAddress, type Address } from "viem";
+
+const PAYOUT = parseEther("0.01");
+const MIN_STAKE = parseEther("0.5");
+const DAY = 24n * 60n * 60n;
+
+enum Status {
+  None,
+  Open,
+  Down,
+  Rejected,
+  Expired,
+}
+
+/** Deterministic, never-used addresses for registering many customers. */
+function makeCustomers(n: number, offset = 0): Address[] {
+  return Array.from({ length: n }, (_, i) =>
+    getAddress(`0x${(0x1000 + offset + i).toString(16).padStart(40, "0")}`),
+  );
+}
+
+async function deployFixture() {
+  const [company, server, w1, w2, w3, stranger] = await hre.viem.getWalletClients();
+  const publicClient = await hre.viem.getPublicClient();
+  const bond = await hre.viem.deployContract("UptimeBond", [
+    server.account.address,
+    [w1.account.address, w2.account.address, w3.account.address],
+    PAYOUT,
+    MIN_STAKE,
+  ]);
+  const as = async (wallet: typeof company) =>
+    hre.viem.getContractAt("UptimeBond", bond.address, { client: { wallet } });
+
+  const asServer = await as(server);
+  const asW1 = await as(w1);
+  const asW2 = await as(w2);
+  const asW3 = await as(w3);
+  const asStranger = await as(stranger);
+  for (const w of [asW1, asW2, asW3]) await w.write.registerWatcher({ value: MIN_STAKE });
+
+  return { bond, company, server, w1, w2, w3, stranger, publicClient, asServer, asW1, asW2, asW3, asStranger };
+}
+
+/** Funded bond (locked for a day) with `n` registered customers. */
+async function readyFixture() {
+  const f = await deployFixture();
+  const lock = BigInt(await time.latest()) + DAY;
+  await f.bond.write.fundBond([lock], { value: parseEther("5") });
+  await f.asServer.write.registerBatch([makeCustomers(3)]);
+  return { ...f, lock };
+}
+
+async function downFixture() {
+  const f = await readyFixture();
+  await f.asW1.write.vote([1n, true]);
+  await f.asW2.write.vote([1n, true]);
+  return f;
+}
+
+describe("UptimeBond", () => {
+  describe("bond", () => {
+    it("locks the bond and only lets the lock grow", async () => {
+      const { bond, lock } = await loadFixture(readyFixture);
+      expect(await bond.read.bond()).to.equal(parseEther("5"));
+      expect(await bond.read.lockUntil()).to.equal(lock);
+      await expect(bond.write.fundBond([lock - 1n], { value: 1n })).to.be.rejectedWith("LockCannotShrink");
+      await bond.write.fundBond([lock + DAY], { value: parseEther("1") });
+      expect(await bond.read.lockUntil()).to.equal(lock + DAY);
+      expect(await bond.read.bond()).to.equal(parseEther("6"));
+    });
+
+    it("only the company funds and withdraws", async () => {
+      const { asStranger } = await loadFixture(readyFixture);
+      await expect(asStranger.write.fundBond([0n], { value: 1n })).to.be.rejectedWith("NotCompany");
+      await expect(asStranger.write.withdrawBond()).to.be.rejectedWith("NotCompany");
+    });
+
+    it("cannot be withdrawn before the lock ends", async () => {
+      const { bond } = await loadFixture(readyFixture);
+      await expect(bond.write.withdrawBond()).to.be.rejectedWith("BondLocked");
+    });
+
+    it("cannot be withdrawn while a payment is pending, then can", async () => {
+      const { bond, company, publicClient, lock } = await loadFixture(downFixture);
+      await time.increaseTo(lock);
+      await expect(bond.write.withdrawBond()).to.be.rejectedWith("PaymentPending");
+      await bond.write.payBatch([1n, 10n]);
+      const before = await publicClient.getBalance({ address: company.account.address });
+      await bond.write.withdrawBond();
+      expect(await bond.read.bond()).to.equal(0n);
+      const after = await publicClient.getBalance({ address: company.account.address });
+      expect(after > before).to.equal(true);
+    });
+
+    it("an open outage blocks withdrawal right after the lock ends", async () => {
+      const { bond, asW1, lock } = await loadFixture(readyFixture);
+      await time.increaseTo(lock - 5n);
+      await asW1.write.vote([1n, true]);
+      await time.increaseTo(lock + 1n);
+      await expect(bond.write.withdrawBond()).to.be.rejectedWith("OutageInProgress");
+    });
+  });
+
+  describe("registration", () => {
+    it("only the server registers customers", async () => {
+      const { asStranger } = await loadFixture(deployFixture);
+      await expect(asStranger.write.registerBatch([makeCustomers(1)])).to.be.rejectedWith("NotServer");
+    });
+
+    it("silently skips duplicates and the zero address", async () => {
+      const { bond, asServer } = await loadFixture(deployFixture);
+      const [a, b] = makeCustomers(2);
+      await asServer.write.registerBatch([[a, a, zeroAddress, b]]);
+      await asServer.write.registerBatch([[b]]);
+      expect(await bond.read.customerCount()).to.equal(2n);
+      expect(await bond.read.isCustomer([a])).to.equal(true);
+      expect(await bond.read.isCustomer([zeroAddress])).to.equal(false);
+    });
+
+    it("stops at 150 customers without failing the batch", async () => {
+      const { bond, asServer } = await loadFixture(deployFixture);
+      await asServer.write.registerBatch([makeCustomers(100)]);
+      await asServer.write.registerBatch([makeCustomers(100, 100)]);
+      expect(await bond.read.customerCount()).to.equal(150n);
+      const events = await bond.getEvents.CustomersRegistered();
+      expect(events[0].args.added).to.equal(50n);
+      expect(events[0].args.total).to.equal(150n);
+    });
+  });
+
+  describe("voting", () => {
+    it("only registered watchers with enough stake vote", async () => {
+      const { asStranger, w1, w2, w3, server } = await loadFixture(readyFixture);
+      await expect(asStranger.write.vote([1n, true])).to.be.rejectedWith("NotWatcher");
+      await expect(asStranger.write.registerWatcher({ value: MIN_STAKE })).to.be.rejectedWith("NotWatcher");
+
+      const bond = await hre.viem.deployContract("UptimeBond", [
+        server.account.address,
+        [w1.account.address, w2.account.address, w3.account.address],
+        PAYOUT,
+        MIN_STAKE,
+      ]);
+      const asW1 = await hre.viem.getContractAt("UptimeBond", bond.address, { client: { wallet: w1 } });
+      await expect(asW1.write.registerWatcher({ value: MIN_STAKE - 1n })).to.be.rejectedWith("NotEnoughStake");
+      await expect(asW1.write.vote([1n, true])).to.be.rejectedWith("NotEnoughStake");
+    });
+
+    it("the first down vote opens an outage with nextOutageId", async () => {
+      const { bond, asW1 } = await loadFixture(readyFixture);
+      expect(await bond.read.nextOutageId()).to.equal(1n);
+      await asW1.write.vote([1n, true]);
+      expect(await bond.read.nextOutageId()).to.equal(2n);
+      const o = await bond.read.getOutage([1n]);
+      expect(o.status).to.equal(Status.Open);
+      expect(o.downVotes).to.equal(1);
+      expect(o.customerCount).to.equal(3);
+    });
+
+    it("an up vote cannot open an outage", async () => {
+      const { asW1 } = await loadFixture(readyFixture);
+      await expect(asW1.write.vote([1n, false])).to.be.rejectedWith("MustOpenWithDown");
+    });
+
+    it("rejects old and future outage numbers", async () => {
+      const { asW1, asW2 } = await loadFixture(readyFixture);
+      await expect(asW1.write.vote([0n, true])).to.be.rejectedWith("WrongOutage");
+      await expect(asW1.write.vote([5n, true])).to.be.rejectedWith("WrongOutage");
+      await asW1.write.vote([1n, true]);
+      await asW2.write.vote([1n, false]);
+      await expect(asW2.write.vote([2n, true])).to.be.rejectedWith("OutageInProgress");
+    });
+
+    it("allows one vote per watcher per outage", async () => {
+      const { asW1 } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await expect(asW1.write.vote([1n, true])).to.be.rejectedWith("AlreadyVoted");
+      await expect(asW1.write.vote([1n, false])).to.be.rejectedWith("AlreadyVoted");
+    });
+
+    it("a second down vote decides and reserves the payout", async () => {
+      const { bond } = await loadFixture(downFixture);
+      const o = await bond.read.getOutage([1n]);
+      expect(o.status).to.equal(Status.Down);
+      expect(o.amountEach).to.equal(PAYOUT);
+      expect(await bond.read.reserved()).to.equal(PAYOUT * 3n);
+      expect(await bond.read.bond()).to.equal(parseEther("5") - PAYOUT * 3n);
+      const [decided] = await bond.getEvents.OutageDecided();
+      expect(decided.args.isDown).to.equal(true);
+    });
+
+    it("rejects votes after the decision", async () => {
+      const { asW3 } = await loadFixture(downFixture);
+      await expect(asW3.write.vote([1n, false])).to.be.rejectedWith("VotingClosed");
+    });
+
+    it("two up votes close the outage without payment", async () => {
+      const { bond, asW1, asW2, asW3 } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await asW2.write.vote([1n, false]);
+      await asW3.write.vote([1n, false]);
+      const o = await bond.read.getOutage([1n]);
+      expect(o.status).to.equal(Status.Rejected);
+      expect(await bond.read.reserved()).to.equal(0n);
+      // No recovery needed: a new outage can open right away.
+      await asW1.write.vote([2n, true]);
+      expect((await bond.read.getOutage([2n])).status).to.equal(Status.Open);
+    });
+
+    it("pays only customers registered before the outage opened", async () => {
+      const { bond, asW1, asW2, asServer } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await asServer.write.registerBatch([makeCustomers(2, 500)]);
+      await asW2.write.vote([1n, true]);
+      expect((await bond.read.getOutage([1n])).customerCount).to.equal(3);
+      expect(await bond.read.reserved()).to.equal(PAYOUT * 3n);
+    });
+  });
+
+  describe("expiry", () => {
+    it("closes an undecided outage after 60 seconds without payment", async () => {
+      const { bond, asW1, asW2, asStranger } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await expect(asStranger.write.closeExpired([1n])).to.be.rejectedWith("NotExpired");
+      await time.increase(60);
+      await expect(asW2.write.vote([1n, true])).to.be.rejectedWith("VotingClosed");
+      await asStranger.write.closeExpired([1n]);
+      expect((await bond.read.getOutage([1n])).status).to.equal(Status.Expired);
+      expect(await bond.read.reserved()).to.equal(0n);
+      await expect(asStranger.write.closeExpired([1n])).to.be.rejectedWith("NotExpired");
+    });
+
+    it("a new outage can open after expiry, even if nobody closed the old one", async () => {
+      const { bond, asW1, asW2 } = await loadFixture(readyFixture);
+      await asW1.write.vote([1n, true]);
+      await time.increase(60);
+      await asW2.write.vote([2n, true]);
+      expect((await bond.read.getOutage([1n])).status).to.equal(Status.Expired);
+      expect((await bond.read.getOutage([2n])).status).to.equal(Status.Open);
+    });
+  });
+
+  describe("recovery", () => {
+    it("blocks a new outage until two watchers confirm recovery", async () => {
+      const { bond, asW1, asW2, asW3 } = await loadFixture(downFixture);
+      await expect(asW3.write.vote([2n, true])).to.be.rejectedWith("OutageInProgress");
+      await asW1.write.confirmRecovery([1n]);
+      await expect(asW1.write.confirmRecovery([1n])).to.be.rejectedWith("AlreadyVoted");
+      await expect(asW3.write.vote([2n, true])).to.be.rejectedWith("OutageInProgress");
+      await asW2.write.confirmRecovery([1n]);
+      expect((await bond.read.getOutage([1n])).recovered).to.equal(true);
+      await expect(asW3.write.confirmRecovery([1n])).to.be.rejectedWith("AlreadyRecovered");
+      await asW3.write.vote([2n, true]);
+      expect((await bond.read.getOutage([2n])).status).to.equal(Status.Open);
+    });
+
+    it("only applies to a down outage", async () => {
+      const { asW1 } = await loadFixture(readyFixture);
+      await expect(asW1.write.confirmRecovery([1n])).to.be.rejectedWith("NotDown");
+    });
+  });
+
+  describe("payment", () => {
+    it("pays every customer once, in batches", async () => {
+      const { bond, asStranger, publicClient } = await loadFixture(downFixture);
+      const customers = makeCustomers(3);
+      await asStranger.write.payBatch([1n, 2n]);
+      expect((await bond.read.getOutage([1n])).nextIndex).to.equal(2);
+      await asStranger.write.payBatch([1n, 2n]);
+      await asStranger.write.payBatch([1n, 2n]); // nothing left: no double payment
+      for (const c of customers) {
+        expect(await publicClient.getBalance({ address: c })).to.equal(PAYOUT);
+      }
+      expect(await bond.read.reserved()).to.equal(0n);
+      expect(await bond.getEvents.Paid({}, { fromBlock: 0n })).to.have.length(3);
+    });
+
+    it("cannot pay an outage that is not down", async () => {
+      const { asStranger, asW1 } = await loadFixture(readyFixture);
+      await expect(asStranger.write.payBatch([1n, 10n])).to.be.rejectedWith("NotDown");
+      await asW1.write.vote([1n, true]);
+      await expect(asStranger.write.payBatch([1n, 10n])).to.be.rejectedWith("NotDown");
+    });
+
+    it("a refusing customer does not stop the others; the money goes to the pool", async () => {
+      const f = await loadFixture(deployFixture);
+      const rejecter = await hre.viem.deployContract("RejectingReceiver");
+      const [a, b] = makeCustomers(2);
+      await f.bond.write.fundBond([BigInt(await time.latest()) + DAY], { value: parseEther("1") });
+      await f.asServer.write.registerBatch([[a, rejecter.address, b]]);
+      await f.asW1.write.vote([1n, true]);
+      await f.asW2.write.vote([1n, true]);
+      await f.bond.write.payBatch([1n, 10n]);
+
+      expect(await f.publicClient.getBalance({ address: a })).to.equal(PAYOUT);
+      expect(await f.publicClient.getBalance({ address: b })).to.equal(PAYOUT);
+      expect(await f.publicClient.getBalance({ address: rejecter.address })).to.equal(0n);
+      expect(await f.bond.read.customerPool()).to.equal(PAYOUT);
+      const failed = await f.bond.getEvents.PaymentFailed();
+      expect(failed).to.have.length(1);
+      expect(failed[0].args.customer).to.equal(getAddress(rejecter.address));
+    });
+
+    it("splits the money equally when the bond is too small", async () => {
+      const f = await loadFixture(deployFixture);
+      await f.bond.write.fundBond([BigInt(await time.latest()) + DAY], { value: PAYOUT * 3n });
+      await f.asServer.write.registerBatch([makeCustomers(4)]);
+      await f.asW1.write.vote([1n, true]);
+      await f.asW2.write.vote([1n, true]);
+      const each = (PAYOUT * 3n) / 4n;
+      expect((await f.bond.read.getOutage([1n])).amountEach).to.equal(each);
+      await f.bond.write.payBatch([1n, 10n]);
+      for (const c of makeCustomers(4)) {
+        expect(await f.publicClient.getBalance({ address: c })).to.equal(each);
+      }
+    });
+
+    it("uses the customer pool before the bond", async () => {
+      const f = await loadFixture(deployFixture);
+      const rejecter = await hre.viem.deployContract("RejectingReceiver");
+      const [a] = makeCustomers(1);
+      await f.bond.write.fundBond([BigInt(await time.latest()) + DAY], { value: parseEther("1") });
+      await f.asServer.write.registerBatch([[a, rejecter.address]]);
+      // Outage 1: the rejecting customer's share goes to the pool.
+      await f.asW1.write.vote([1n, true]);
+      await f.asW2.write.vote([1n, true]);
+      await f.bond.write.payBatch([1n, 10n]);
+      await f.asW1.write.confirmRecovery([1n]);
+      await f.asW2.write.confirmRecovery([1n]);
+      expect(await f.bond.read.customerPool()).to.equal(PAYOUT);
+      const bondBefore = await f.bond.read.bond();
+      // Outage 2: needs 2 × PAYOUT, one comes from the pool.
+      await f.asW1.write.vote([2n, true]);
+      await f.asW2.write.vote([2n, true]);
+      expect(await f.bond.read.customerPool()).to.equal(0n);
+      expect(await f.bond.read.bond()).to.equal(bondBefore - PAYOUT);
+    });
+
+    it("decides without payment when nobody is registered", async () => {
+      const f = await loadFixture(deployFixture);
+      await f.bond.write.fundBond([BigInt(await time.latest()) + DAY], { value: parseEther("1") });
+      await f.asW1.write.vote([1n, true]);
+      await f.asW2.write.vote([1n, true]);
+      const o = await f.bond.read.getOutage([1n]);
+      expect(o.status).to.equal(Status.Down);
+      expect(o.amountEach).to.equal(0n);
+      expect(await f.bond.read.reserved()).to.equal(0n);
+      await f.bond.write.payBatch([1n, 10n]);
+      expect(await f.bond.getEvents.Paid()).to.have.length(0);
+    });
+
+    it("decides without payment when the bond is empty", async () => {
+      const f = await loadFixture(deployFixture);
+      await f.asServer.write.registerBatch([makeCustomers(2)]);
+      await f.asW1.write.vote([1n, true]);
+      await f.asW2.write.vote([1n, true]);
+      expect((await f.bond.read.getOutage([1n])).amountEach).to.equal(0n);
+      await f.bond.write.payBatch([1n, 10n]);
+      expect(await f.publicClient.getBalance({ address: makeCustomers(1)[0] })).to.equal(0n);
+    });
+  });
+
+  describe("watcher stake", () => {
+    it("is returned after the lock ends, and the watcher cannot vote again", async () => {
+      const { asW1, lock } = await loadFixture(readyFixture);
+      await expect(asW1.write.withdrawWatcherBond()).to.be.rejectedWith("BondLocked");
+      await time.increaseTo(lock);
+      await asW1.write.withdrawWatcherBond();
+      await expect(asW1.write.vote([1n, true])).to.be.rejectedWith("NotWatcher");
+      await expect(asW1.write.registerWatcher({ value: MIN_STAKE })).to.be.rejectedWith("NotWatcher");
+    });
+  });
+
+  describe("gas", () => {
+    it("measures payBatch for 100 customers", async () => {
+      const f = await loadFixture(deployFixture);
+      await f.bond.write.fundBond([BigInt(await time.latest()) + DAY], { value: parseEther("5") });
+      await f.asServer.write.registerBatch([makeCustomers(100)]);
+      await f.asW1.write.vote([1n, true]);
+      await f.asW2.write.vote([1n, true]);
+      const hash = await f.bond.write.payBatch([1n, 100n]);
+      const receipt = await f.publicClient.waitForTransactionReceipt({ hash });
+      console.log(`      payBatch(100 new addresses) gasUsed: ${receipt.gasUsed}`);
+      expect(await f.bond.getEvents.Paid({}, { fromBlock: receipt.blockNumber })).to.have.length(100);
+    });
+  });
+});
