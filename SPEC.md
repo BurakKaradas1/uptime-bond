@@ -31,10 +31,12 @@ Monad testnet, chain ID `10143`. Adresler `deployments.json` dosyasından okunur
 
 ```json
 {
-  "rehearsal": { "chainId": 10143, "uptimeBond": "0x...", "block": 0 },
-  "stage":     { "chainId": 10143, "uptimeBond": "0x...", "block": 0 }
+  "rehearsal": { "chainId": 10143, "uptimeBond": "0x...", "block": 0, "witnessLog": "0x..." },
+  "stage":     { "chainId": 10143, "uptimeBond": "0x...", "block": 0, "witnessLog": "0x..." }
 }
 ```
+
+`witnessLog` isteğe bağlıdır ve yalnız aynı kayıttaki `uptimeBond` için geçerlidir (salon tanığı, #11). `scripts/deploy-witness-log.ts` ekler; yeni `UptimeBond` kurulunca alan silinir, çünkü kesinti numaraları her kontratta 1'den başlar.
 
 `BOND_ENV=rehearsal` veya `BOND_ENV=stage` hangisinin kullanılacağını seçer. Belirtilmezse program hata verip durur.
 RPC adresi `RPC_URL` ile verilir. Resmi RPC `https://testnet-rpc.monad.xyz` saniyede 20 istekle sınırlıdır. Yedek: `https://rpc.ankr.com/monad_testnet`.
