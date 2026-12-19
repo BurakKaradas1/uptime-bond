@@ -23,8 +23,10 @@ Anahtarlar sohbete, issue'ya, PR'a veya yapay zekaya yazılmaz. Dosyalar elden (
 - **Sunucu:** `contracts/.env.server` içeriği repo kökündeki `.env` dosyasına konur. Programlar yalnız kökteki `.env` dosyasını okur. Ek satırlar:
   - `CONTROL_TOKEN=` en az 16 karakter, kumanda için.
   - `ORDERS_URL=http://127.0.0.1:8788`
-- **Gözcü N:** `contracts/.env.watcher-N` içeriği o bilgisayarda kökteki `.env` dosyasına konur. Ek satırlar:
-  - `ORDERS_URL=<sipariş tüneli>`, `SERVER_URL=<kayıt tüneli>`.
+- **Gözcü N:** `contracts/.env.watcher-N` dosyası o bilgisayarda iki yere konur:
+  - Kökteki `.env`: `watcher.mjs` bunu okur. Ek satırlar: `ORDERS_URL=<sipariş tüneli>`, `SERVER_URL=<kayıt tüneli>`.
+  - `contracts/.env`: gözcü kaydı (`register-watcher.ts`) Hardhat ile çalışır ve anahtarı yalnız buradan okur.
+  - Dosyada `BOND_ENV=rehearsal` yazar. Sahne için her komutun başına `BOND_ENV=stage` eklenir. Komut satırındaki değer dosyadakinin önüne geçer.
 - **Yedek ödeme:** firma cüzdanı (`contracts/.env`) kullanılır. Sunucunun ve çalışan gözcülerin cüzdanı kullanılmaz, yoksa işlem numaraları çakışır.
 - `RPC_URL`: resmi RPC (`https://testnet-rpc.monad.xyz`) salonda "Too Many Requests" verdi (#5). Sunucu ile gözcüler farklı RPC kullansın, Ankr yedekte dursun: `https://rpc.ankr.com/monad_testnet`.
 
@@ -40,7 +42,7 @@ BOND_ENV=stage BOND_AMOUNT=<MON> LOCK_HOURS=<saat> npx hardhat run scripts/fund.
 BOND_ENV=stage npx hardhat run scripts/verify.ts --network monadTestnet
 ```
 
-Sonra her gözcü kendi bilgisayarında:
+Sonra her gözcü kendi bilgisayarında, `contracts/` içinde (anahtar `contracts/.env` dosyasında olmalı, yukarıya bak):
 
 ```sh
 BOND_ENV=stage npx hardhat run scripts/register-watcher.ts --network monadTestnet
@@ -81,7 +83,11 @@ Her adımın sonunda yazan şey görülmeden sonrakine geçilmez.
    → "server ready on 8787" ve "writing to stage contract 0x…" satırındaki adres `deployments.json` ile aynı.
 3. **Sunucu: iki tünel.** Biri 8787 (kayıt), biri 8788 (sipariş). Adresler yazılır.
 4. **`docs/config.json`** iki tünel adresiyle güncellenip `main`'e gönderilir (PR ile). GitHub Pages güncellenince `https://burakkaradas1.github.io/uptime-bond/config.json` yeni adresleri gösterir.
-5. **Gözcüler.** Her biri `.env` içine iki tünel adresini yazar, `node services/watcher.mjs` çalıştırır → "watcher 0x… on stage", ardından "check ok".
+5. **Gözcüler.** Her biri kökteki `.env` içine iki tünel adresini yazar ve çalıştırır:
+   ```sh
+   BOND_ENV=stage node services/watcher.mjs
+   ```
+   → "watcher 0x… on stage" (adres `deployments.json` içindeki `stage` ile aynı), ardından "check ok". "on rehearsal" yazıyorsa durdurulur: `BOND_ENV=stage` eksik.
 6. **Sahne.** `<kayıt tüneli>/stage/` tam ekran. Üç gözcü kutusu dolu, servis "açık".
 7. **Bekleme.** Gözcüler en az **5 dakika** çalışır; kesinti raporu önceki 5 dakikayı ister. Saat yazılır.
 8. **Telefonlar.** QR okutulur. Her telefonda "Güvence altındasın" görünene kadar beklenir (kayıt zincirde). Perdede kayıt sayısı ve `onchain` sayısı eşitlenir.
