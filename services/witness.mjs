@@ -108,6 +108,7 @@ export function createWitness({
   const outages = new Map(); // outageId -> Map(address -> result)
   const witnessOrders = new Set();
   const scheduled = new Set();
+  const noOpeningTime = new Set(); // outages seen without an opening time, so the wait is logged once
   const running = new Map();
   const retryAt = new Map(); // outageId -> when a failed round may be tried again
   const AGAIN = Symbol("again");
@@ -206,23 +207,28 @@ export function createWitness({
 
   /** The server calls this with the current outage; the evidence is published when the window closes. */
   function observe(outage) {
-    if (!enabled) return;
+    // No outage known (yet): after a restart the first reads may come before the server knows the current one,
+    // and an outage found on disk may still have its window open. Nothing is closed until the outage is known.
+    if (!enabled || !outage) return;
+    const opened = openedAtMs(outage);
     // A round that failed (RPC busy) is tried again on a later /state read, without a restart. Every outage
     // waiting for one, not only the current one: a new outage may have opened since.
     for (const [id, at] of retryAt) {
-      // The current outage's window may still be open after a restart: its own timer handles it.
-      const opened = outage?.id === id ? openedAtMs(outage) : null;
-      if (opened != null && now() < opened + acceptMs) continue;
+      // The current outage's window may still be open, or its opening time not known yet: its own timer handles it.
+      if (id === outage.id && (opened == null || now() < opened + acceptMs)) continue;
       if (now() >= at && !running.has(id)) {
         retryAt.delete(id);
         finalize(id);
       }
     }
-    if (!outage || scheduled.has(outage.id)) return;
+    if (scheduled.has(outage.id)) return;
+    // Without an opening time the window is not open yet: wait for a read that has it (logged once).
+    if (opened == null) {
+      if (!noOpeningTime.has(outage.id)) log(`witness ${outage.id}: no opening time yet, waiting for it`);
+      noOpeningTime.add(outage.id);
+      return;
+    }
     scheduled.add(outage.id);
-    const opened = openedAtMs(outage);
-    // Logged once: without an opening time the window never opens, so there is nothing to record.
-    if (opened == null) return log(`witness ${outage.id}: no opening time, nothing will be recorded`);
     setTimer(() => finalize(outage.id), Math.max(0, opened + acceptMs - now()));
   }
 

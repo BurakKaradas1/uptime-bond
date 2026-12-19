@@ -420,3 +420,31 @@ test("after a restart, the current outage's open window is not closed early", as
     assert.equal((await again.witness.accept(await phone(first.accounts[1], 1, true), again.outage)).status, 200);
   });
 });
+
+test("an outage first seen without an opening time is scheduled once the time arrives", async () => {
+  const { witness, accounts, timers, outage, advance } = setup({ recordedHash: async () => null, record: async () => "0xtx" });
+  witness.observe({ id: 1 }); // the server knows the id before the opening time
+  assert.equal(timers.length, 0);
+  witness.observe(outage);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 120_000);
+  await witness.accept(await phone(accounts[0], 1, false), outage);
+  advance(120_000);
+  timers[0].fn();
+  assert.equal((await witness.finalize(1)).total, 1);
+});
+
+test("after a restart, a read with no outage known yet does not close the current outage's window", async () => {
+  await withDir(async (dir) => {
+    const first = setup({ dir });
+    await first.witness.accept(await phone(first.accounts[0], 1, false), first.outage);
+    let records = 0;
+    const again = setup({ dir, accounts: first.accounts, recordedHash: async () => null, record: async () => { records++; return "0xtx"; } });
+    again.advance(30_000);
+    again.witness.observe(null); // the server has not read the chain yet
+    again.witness.observe({ id: 1 }); // nor the opening time
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(records, 0);
+    assert.equal((await again.witness.accept(await phone(first.accounts[1], 1, true), again.outage)).status, 200);
+  });
+});
