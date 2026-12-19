@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Kesinti Kefili · Perde</title>
+<link rel="stylesheet" href="stage.css">
+</head>
+<body data-phase="loading">
+<header class="top">
+  <div class="brand">Kesinti Kefili <span id="env" class="env" hidden>PROVA</span></div>
+  <div class="service" id="service"><span class="dot"></span><span id="service-text">veri yok</span></div>
+</header>
+
+<section class="headline">
+  <h1 id="headline">Bağlanıyor</h1>
+  <p id="subline"></p>
+</section>
+
+<main class="grid">
+  <section class="panel">
+    <h2>Güvence</h2>
+    <div class="stat">
+      <span class="label">Kilitli teminat</span>
+      <strong id="bond">veri yok</strong>
+      <span class="hint" id="lock"></span>
+    </div>
+    <div class="stat">
+      <span class="label">Güvencedeki kafe</span>
+      <strong id="insured">veri yok</strong>
+      <span class="hint" id="registered"></span>
+    </div>
+    <div class="join">
+      <img src="qr.svg" alt="Kayıt sayfasının QR kodu" width="200" height="200">
+      <div><strong>Kafeni aç</strong><span>burakkaradas1.github.io<br>/uptime-bond</span></div>
+    </div>
+  </section>
+
+  <section class="panel center">
+    <h2>Gözcüler <span class="hint" id="outage-id"></span></h2>
+    <ol class="watchers" id="watchers">
+      <li data-vote="none"><span class="who">Gözcü 1</span><span class="vote">veri yok</span><span class="tx"></span></li>
+      <li data-vote="none"><span class="who">Gözcü 2</span><span class="vote">veri yok</span><span class="tx"></span></li>
+      <li data-vote="none"><span class="who">Gözcü 3</span><span class="vote">veri yok</span><span class="tx"></span></li>
+    </ol>
+    <div class="payout">
+      <span class="label">Ödendi</span>
+      <strong id="paid">—</strong>
+      <span class="hint" id="each"></span>
+      <div class="bar"><div id="bar"></div></div>
+    </div>
+    <div class="times">
+      <div><span class="label">Tespit ve oylama</span><strong id="detect">—</strong><span class="hint">düğmeden karara</span></div>
+      <div><span class="label">Zincirde ödeme</span><strong id="payout">—</strong><span class="hint">karardan son ödemeye</span></div>
+    </div>
+    <p class="lasttx" id="lasttx"></p>
+  </section>
+
+  <section class="panel">
+    <h2>Canlı akış <span class="tag">menü örnek</span></h2>
+    <ul class="feed" id="feed"><li class="empty">veri yok</li></ul>
+  </section>
+</main>
+
+<footer class="foot">
+  <span>Test MON'un gerçek para değeri yoktur. Ödeme, yarışmadaki oyuna bağlı değildir.</span>
+  <span id="clock"></span>
+</footer>
+<script type="module" src="stage.js"></script>
+</body>
+</html>
