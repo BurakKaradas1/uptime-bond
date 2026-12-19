@@ -56,19 +56,20 @@ body {
 /* No outage yet: a QR about twice as large in the center, readable from the back rows. */
 .bigjoin { display: none; align-items: center; gap: 1.6vw; margin-top: auto; margin-bottom: auto; }
 .bigjoin img { width: 21vw; height: 21vw; background: #fff; padding: .8vw; border-radius: .8vw; flex: none; }
-.bigjoin strong { display: block; font-size: 2.2vw; line-height: 1.15; color: var(--green); margin-bottom: 1vh; }
+.bigjoin strong { display: block; font-size: 2vw; line-height: 1.15; color: var(--green); margin-bottom: 1vh; }
 .bigjoin span { color: var(--muted); font-size: 1.2vw; overflow-wrap: anywhere; }
+.bigjoin > div { min-width: 0; }
 [data-outage=none] .bigjoin { display: flex; }
 [data-outage=none] .payout, [data-outage=none] .times, [data-outage=none] .join { display: none; }
 
-.watchers { list-style: none; display: grid; grid-template-columns: repeat(3, 1fr); gap: .8vw; }
+.watchers { list-style: none; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8vw; }
 .watchers li {
   border-radius: .8vw; padding: 1.4vh .9vw; background: #f1ece0; border: .15vw solid transparent;
   display: flex; flex-direction: column; gap: .4vh; transition: background .3s, transform .3s;
 }
 .watchers .who { color: var(--muted); font-size: 1vw; }
 .watchers .vote { font-size: 1.8vw; font-weight: 800; white-space: nowrap; }
-.watchers li[data-vote=none] .vote, .watchers li[data-vote=wait] .vote { font-size: 1.4vw; }
+.watchers li[data-vote=none] .vote, .watchers li[data-vote=wait] .vote { font-size: 1.2vw; }
 .watchers .tx { font: .8vw ui-monospace, Consolas, monospace; color: var(--muted); min-height: 1.2em; }
 .watchers li[data-vote=down] { background: var(--red-bg); border-color: var(--red); transform: translateY(-.3vh); }
 .watchers li[data-vote=down] .vote { color: var(--red); }
