@@ -387,6 +387,15 @@ async function fakeNode(t, { refusal = "replacement transaction underpriced", ti
       if (node.mining) mine();
       return tx.hash;
     },
+    eth_getTransactionByHash([hash]) {
+      const tx = [node.pool, ...node.mined].find((t) => t?.hash === hash);
+      if (!tx) return null;
+      return {
+        hash, nonce: hex(tx.nonce), from: addr(1), to: addr(9), gas: hex(tx.gas ?? 0n), value: "0x0", input: "0x", type: "0x2",
+        maxFeePerGas: hex(tx.maxFeePerGas), maxPriorityFeePerGas: hex(tx.maxPriorityFeePerGas), chainId: hex(10143),
+        blockHash: null, blockNumber: null, transactionIndex: null, v: "0x0", r: "0x1", s: "0x1", accessList: [],
+      };
+    },
     eth_getTransactionReceipt([hash]) {
       const i = node.mined.findIndex((tx) => tx.hash === hash);
       return i === -1 ? null : { transactionHash: hash, status: "0x1", blockNumber: hex(i + 1), logs: [] };
@@ -503,6 +512,25 @@ test("a transaction that is never mined does not make the fee grow without end",
   node.mining = true;
   await contract.payBatch(1n, 25n);
   assert.equal(node.mined.at(-1).maxFeePerGas, fees[0]);
+});
+
+test("a capped transaction that the node dropped does not block the next writes", async (t) => {
+  const node = await fakeNode(t);
+  const contract = node.connect(generatePrivateKey());
+  node.mining = false;
+  let capped = false;
+  for (let i = 0; i < 12 && !capped; i++) {
+    await contract.registerBatch([addr(1)]).catch((error) => { capped = /more than 4x/.test(error.message); });
+  }
+  assert.ok(capped, "the cap was not reached");
+  const normal = node.accepted[0].maxFeePerGas;
+  // The node drops it from its pool without mining it.
+  node.pool = null;
+  node.mining = true;
+  await contract.payBatch(1n, 25n);
+  assert.equal(node.mined.length, 1);
+  assert.equal(node.mined[0].nonce, 0);
+  assert.equal(node.mined[0].maxFeePerGas, normal);
 });
 
 test("refuses to start without complete settings and never shows the key", () => {
