@@ -11,6 +11,7 @@ const VOTE_WINDOW_S = 60; // UptimeBond.VOTE_WINDOW
 const REGISTER_BATCH = 50;
 const PAY_BATCH = 25;
 const REPLACE_TRIES = 5;
+const MAX_FEE_FACTOR = 4n; // a replacement never offers more than this times the current fee
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Only the short text: the long one contains the RPC address, which may hold an access key.
@@ -26,6 +27,7 @@ export const reasonOf = (error) => error.reason ?? error.shortMessage ?? error.m
 export function createSettler({ contract, onPayoutDone, now = Date.now, log = console.log }) {
   let from = 1n; // every outage before this one is finished
   let busy = false; // an outage is being voted on or paid
+  let seen = 1n; // nextOutageId at the start of the last pass
 
   async function payoutDone(id) {
     try {
@@ -39,10 +41,7 @@ export function createSettler({ contract, onPayoutDone, now = Date.now, log = co
   async function settleOne(id) {
     let outage = await contract.getOutage(id);
     if (Number(outage.status) === Status.Open) {
-      if (now() / 1000 < Number(outage.openedAt) + VOTE_WINDOW_S) {
-        busy = true;
-        return false;
-      }
+      if (now() / 1000 < Number(outage.openedAt) + VOTE_WINDOW_S) return false;
       try {
         const { hash } = await contract.closeExpired(id);
         log(`outage ${id} expired, closed: ${hash}`);
@@ -54,14 +53,11 @@ export function createSettler({ contract, onPayoutDone, now = Date.now, log = co
       }
     }
     if (Number(outage.status) !== Status.Down) return true;
-    const before = busy;
-    busy ||= outage.nextIndex < outage.customerCount; // stays true when a payment fails below
     while (outage.nextIndex < outage.customerCount) {
       const { hash, block } = await contract.payBatch(id, BigInt(PAY_BATCH));
       outage = await contract.getOutage(id, block);
       log(`outage ${id}: ${outage.nextIndex}/${outage.customerCount} payments processed: ${hash}`);
     }
-    busy = before;
     payoutDone(id);
     return true;
   }
@@ -69,17 +65,20 @@ export function createSettler({ contract, onPayoutDone, now = Date.now, log = co
   /** One pass over the unfinished outages. Returns true when all of them are finished. */
   async function settle() {
     const next = await contract.nextOutageId();
-    busy = false;
+    seen = next;
+    // Until this pass has finished, an unfinished outage holds registrations back, also when a step fails below.
+    busy = from < next;
     let allDone = true;
     for (let id = from; id < next; id++) {
       if (!(await settleOne(id))) allDone = false;
       else if (allDone) from = id + 1n;
     }
+    busy = !allDone;
     return allDone;
   }
   settle.busy = () => busy;
   /** Asks the chain whether an outage began since the last pass. */
-  settle.hasNew = async () => (await contract.nextOutageId()) > from;
+  settle.hasNew = async () => (await contract.nextOutageId()) > seen;
   return settle;
 }
 
@@ -200,10 +199,16 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
   async function feesFor(nonce) {
     const { maxFeePerGas, maxPriorityFeePerGas } = await publicClient.estimateFeesPerGas();
     if (last?.nonce !== nonce) return { maxFeePerGas, maxPriorityFeePerGas };
-    return {
+    const raised = {
       maxFeePerGas: higher(maxFeePerGas, raise(last.maxFeePerGas)),
       maxPriorityFeePerGas: higher(maxPriorityFeePerGas, raise(last.maxPriorityFeePerGas)),
     };
+    // Every resend raises the fee again, so a transaction that is never mined would make it grow without end.
+    // Past the cap we stop replacing and wait: the waiting one is mined, or the normal fee rises to meet it.
+    if (raised.maxFeePerGas > maxFeePerGas * MAX_FEE_FACTOR) {
+      throw new Error(`transaction ${nonce} is still waiting; replacing it would cost more than ${MAX_FEE_FACTOR}x the normal fee`);
+    }
+    return raised;
   }
 
   const minedCount = () => publicClient.getTransactionCount({ address: account.address, blockTag: "latest" });
