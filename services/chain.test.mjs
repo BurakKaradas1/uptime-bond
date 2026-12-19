@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createWorker, readSettings, Status } from "./chain.mjs";
+import { keccak256, parseTransaction } from "viem";
+import { generatePrivateKey } from "viem/accounts";
+import { connectContract, createWorker, readSettings, Status } from "./chain.mjs";
 import { payAll } from "./pay.mjs";
 import { openRegistry } from "./registry.mjs";
 
@@ -261,6 +264,100 @@ test("the backup command gives up instead of claiming success", async () => {
   const contract = fakeContract();
   contract.fail.nextOutageId = Array.from({ length: 3 }, () => new Error("rpc down"));
   assert.equal(await payAll({ contract, now, log: silent, waitMs: 1, maxFails: 3 }), false);
+});
+
+// A node with a waiting pool: the same nonce is replaced only when both fees are at least 10% higher.
+async function fakeNode(t, { refusal = "replacement transaction underpriced", tip = 2_000_000_000n } = {}) {
+  const node = { mining: true, pool: null, mined: [], accepted: [], refused: 0 };
+  const hex = (v) => `0x${v.toString(16)}`;
+  const mine = () => { if (node.pool) { node.mined.push(node.pool); node.pool = null; } };
+  const answers = {
+    eth_chainId: () => hex(10143),
+    eth_call: () => "0x",
+    eth_estimateGas: () => hex(100_000),
+    eth_blockNumber: () => hex(node.mined.length + 1),
+    eth_maxPriorityFeePerGas: () => hex(tip),
+    eth_getBlockByNumber: () => ({ number: "0x1", timestamp: "0x1", baseFeePerGas: hex(100_000_000_000n), transactions: [] }),
+    eth_getTransactionCount: () => hex(node.mined.length),
+    eth_sendRawTransaction([raw]) {
+      const tx = { hash: keccak256(raw), nonce: 0, maxPriorityFeePerGas: 0n, ...parseTransaction(raw) };
+      const enough = (field) => tx[field] * 10n >= node.pool[field] * 11n;
+      if (node.pool?.nonce === tx.nonce && !(enough("maxFeePerGas") && enough("maxPriorityFeePerGas"))) {
+        node.refused += 1;
+        throw new Error(refusal);
+      }
+      node.pool = tx;
+      node.accepted.push(tx);
+      if (node.mining) mine();
+      return tx.hash;
+    },
+    eth_getTransactionReceipt([hash]) {
+      const i = node.mined.findIndex((tx) => tx.hash === hash);
+      return i === -1 ? null : { transactionHash: hash, status: "0x1", blockNumber: hex(i + 1), logs: [] };
+    },
+  };
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const { id, method, params } = JSON.parse(body);
+      let reply;
+      try {
+        if (!answers[method]) throw Object.assign(new Error("method not found"), { code: -32601 });
+        reply = { result: answers[method](params) };
+      } catch (error) {
+        reply = { error: { code: error.code ?? -32000, message: error.message } };
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, ...reply }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  node.connect = (privateKey) => connectContract({
+    rpcUrl: `http://127.0.0.1:${server.address().port}`, privateKey, address: addr(9), chainId: 10143, receiptTimeoutMs: 200,
+  });
+  return node;
+}
+
+test("a payment takes the place of a stuck registration by paying a higher fee", async (t) => {
+  const node = await fakeNode(t);
+  const contract = node.connect(generatePrivateKey());
+  node.mining = false;
+  await assert.rejects(contract.registerBatch([addr(1)]), /Timed out/);
+  node.mining = true;
+  await contract.payBatch(1n, 25n);
+  const [stuck, payment] = node.accepted;
+  assert.equal(payment.nonce, stuck.nonce);
+  assert.equal(node.refused, 0);
+  assert.deepEqual(node.mined, [payment]);
+
+  // The next transaction goes back to the normal fee.
+  await contract.payBatch(1n, 25n);
+  assert.equal(node.mined[1].nonce, 1);
+  assert.equal(node.mined[1].maxFeePerGas, stuck.maxFeePerGas);
+});
+
+test("a restarted server also replaces the transaction that was stuck before", async (t) => {
+  for (const refusal of ["replacement transaction underpriced", "An existing transaction had higher priority"]) {
+    const node = await fakeNode(t, { refusal, tip: 0n });
+    const key = generatePrivateKey();
+    node.mining = false;
+    await assert.rejects(node.connect(key).registerBatch([addr(1)]), /Timed out/);
+    node.mining = true;
+    await node.connect(key).payBatch(1n, 25n);
+    assert.equal(node.refused, 1, refusal);
+    assert.equal(node.mined.length, 1, refusal);
+  }
+});
+
+test("another send error is not answered with a higher fee", async (t) => {
+  const node = await fakeNode(t, { refusal: "insufficient balance" });
+  const key = generatePrivateKey();
+  node.mining = false;
+  await assert.rejects(node.connect(key).registerBatch([addr(1)]));
+  await assert.rejects(node.connect(key).payBatch(1n, 25n));
+  assert.equal(node.refused, 1);
 });
 
 test("refuses to start without complete settings and never shows the key", () => {

@@ -10,6 +10,7 @@ export const Status = { None: 0, Open: 1, Down: 2, Rejected: 3, Expired: 4 };
 const VOTE_WINDOW_S = 60; // UptimeBond.VOTE_WINDOW
 const REGISTER_BATCH = 50;
 const PAY_BATCH = 25;
+const REPLACE_TRIES = 5;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Only the short text: the long one contains the RPC address, which may hold an access key.
@@ -155,6 +156,12 @@ const ABI = parseAbi([
   ...["NotServer", "NotDown", "NotExpired", "Reentrancy"].map((name) => `error ${name}()`),
 ]);
 
+// Nodes replace a waiting transaction only when both fees are at least 10% higher. 20% leaves room.
+const raise = (fee) => (fee * 12n) / 10n + 1n;
+const higher = (a, b) => (a > b ? a : b);
+// The node still holds a transaction with this nonce and wants a higher fee. The wording differs between nodes.
+const isFeeRefusal = (error) => /underpriced|already known|higher priority/i.test(`${error.details ?? ""} ${error.message}`);
+
 /** Real contract over viem. All transactions go through one queue, each waits for the one before it. */
 export function connectContract({ rpcUrl, privateKey, address, chainId, receiptTimeoutMs = 30_000 }) {
   if (chainId !== monadTestnet.id) throw new Error(`deployments.json has chain ${chainId}, expected ${monadTestnet.id}`);
@@ -166,16 +173,43 @@ export function connectContract({ rpcUrl, privateKey, address, chainId, receiptT
   const read = (functionName, args = [], blockNumber) => publicClient.readContract({ address, abi: ABI, functionName, args, blockNumber });
 
   let nextNonce = 0;
+  let last = null; // nonce and fees of the last transaction that was sent, or refused because of its fee
+
+  async function feesFor(nonce) {
+    const { maxFeePerGas, maxPriorityFeePerGas } = await publicClient.estimateFeesPerGas();
+    if (last?.nonce !== nonce) return { maxFeePerGas, maxPriorityFeePerGas };
+    return {
+      maxFeePerGas: higher(maxFeePerGas, raise(last.maxFeePerGas)),
+      maxPriorityFeePerGas: higher(maxPriorityFeePerGas, raise(last.maxPriorityFeePerGas)),
+    };
+  }
+
+  // A refusal is also how we learn about a stuck transaction from before a restart: raise the fee and try again.
+  async function broadcast(request, nonce) {
+    for (let attempt = 1; ; attempt++) {
+      const fees = await feesFor(nonce);
+      try {
+        // writeContract also checks that the RPC is on the right chain before it signs.
+        const hash = await walletClient.writeContract({ ...request, nonce, ...fees });
+        last = { nonce, ...fees };
+        return hash;
+      } catch (error) {
+        if (!isFeeRefusal(error)) throw error;
+        last = { nonce, ...fees };
+        if (attempt >= REPLACE_TRIES) throw error;
+      }
+    }
+  }
+
   async function send(functionName, args) {
     try {
       // The simulation costs no gas and gives the contract's own error name.
       await publicClient.simulateContract({ address, abi: ABI, functionName, args, account });
       const gas = await publicClient.estimateContractGas({ address, abi: ABI, functionName, args, account });
-      // Count only mined transactions: if an earlier one is stuck, this one takes its place instead of waiting
-      // behind it. Both are safe to lose or repeat, because the contract skips what is already done.
+      // Count only mined transactions: if an earlier one is stuck, this one takes its place (with a higher
+      // fee) instead of waiting behind it. Both are safe to lose or repeat, because the contract skips what is already done.
       const nonce = Math.max(nextNonce, await publicClient.getTransactionCount({ address: account.address, blockTag: "latest" }));
-      // writeContract also checks that the RPC is on the right chain before it signs.
-      const hash = await walletClient.writeContract({ address, abi: ABI, functionName, args, nonce, gas: (gas * 12n) / 10n });
+      const hash = await broadcast({ address, abi: ABI, functionName, args, gas: (gas * 12n) / 10n }, nonce);
       const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: receiptTimeoutMs, checkReplacement: false });
       nextNonce = nonce + 1;
       if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted`);
