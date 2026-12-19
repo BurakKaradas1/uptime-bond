@@ -211,7 +211,8 @@ export function readSettings(env, deployments) {
   if (!/^0x[0-9a-fA-F]{64}$/.test(PRIVATE_KEY ?? "")) throw new Error("PRIVATE_KEY is missing or not a 0x... key. Put it in .env.");
   const deployment = deployments[BOND_ENV];
   if (!deployment?.uptimeBond) throw new Error(`deployments.json has no ${BOND_ENV} contract.`);
-  return { name: BOND_ENV, rpcUrl: RPC_URL, privateKey: PRIVATE_KEY, address: deployment.uptimeBond, chainId: deployment.chainId };
+  if (!Number.isSafeInteger(deployment.block)) throw new Error(`deployments.json has no block for the ${BOND_ENV} contract.`);
+  return { name: BOND_ENV, rpcUrl: RPC_URL, privateKey: PRIVATE_KEY, address: deployment.uptimeBond, chainId: deployment.chainId, block: deployment.block };
 }
 
 /** Settings for the programs: .env and deployments.json at the repo root. */
