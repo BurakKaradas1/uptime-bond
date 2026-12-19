@@ -4,10 +4,11 @@ import { zeroAddress, zeroHash } from "viem";
 
 const HASH = `0x${"ab".repeat(32)}` as const;
 const OTHER = `0x${"cd".repeat(32)}` as const;
+const BOND = "0x00000000000000000000000000000000000b0bd0" as const;
 
 async function deploy() {
   const [deployer, recorder, stranger] = await hre.viem.getWalletClients();
-  const log = await hre.viem.deployContract("WitnessLog", [recorder.account.address]);
+  const log = await hre.viem.deployContract("WitnessLog", [recorder.account.address, BOND]);
   const as = (wallet: typeof deployer) => hre.viem.getContractAt("WitnessLog", log.address, { client: { wallet } });
   return { log, asRecorder: await as(recorder), asStranger: await as(stranger), deployer };
 }
@@ -52,7 +53,13 @@ describe("WitnessLog", () => {
 
   it("the deployer records when no recorder is given", async () => {
     const { deployer } = await deploy();
-    const log = await hre.viem.deployContract("WitnessLog", [zeroAddress]);
+    const log = await hre.viem.deployContract("WitnessLog", [zeroAddress, BOND]);
     expect((await log.read.recorder()).toLowerCase()).to.equal(deployer.account.address.toLowerCase());
+  });
+
+  it("belongs to one UptimeBond, which must be given", async () => {
+    const { log } = await deploy();
+    expect((await log.read.uptimeBond()).toLowerCase()).to.equal(BOND.toLowerCase());
+    await expect(hre.viem.deployContract("WitnessLog", [zeroAddress, zeroAddress])).to.be.rejectedWith("NoUptimeBond");
   });
 });

@@ -1,7 +1,7 @@
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { registrationMessage } from "./message.js";
 import { cafeLook, phoneMode, shortHash } from "./cafe.js";
-import { outageToWitness, witnessKey, witnessMessage } from "./witness.js";
+import { orderOutcome, outageToWitness, witnessKey, witnessMessage } from "./witness.js";
 
 const KEY = "uptime-bond-key";
 const SEEN_PAYMENT = "uptime-bond-seen-payment"; // only remembers which payment was already celebrated
@@ -237,6 +237,22 @@ async function postOrder(orderId, item) {
   return { res, ok: res.ok && data?.orderId === orderId && data.status === "accepted" };
 }
 
+// The witness's own attempt: its result is only signed when it really says something about an outage.
+async function witnessOrder(orders, orderId, item) {
+  try {
+    const res = await fetch(`${orders}/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ orderId, cafe: me.name, item }),
+      signal: AbortSignal.timeout?.(5000),
+    });
+    const data = await res.json().catch(() => null);
+    return orderOutcome({ status: res.status, accepted: data?.orderId === orderId && data?.status === "accepted" });
+  } catch {
+    return orderOutcome({ error: true });
+  }
+}
+
 async function witness() {
   let done = null;
   try { done = localStorage.getItem(WITNESS_DONE); } catch { /* storage blocked */ }
@@ -247,14 +263,19 @@ async function witness() {
   try { account = loadAccount(); } catch { /* storage blocked */ }
   if (!account) return;
   witnessing = true;
-  const key = witnessKey(state, outageId);
+  const w = state.witness;
+  const key = witnessKey(w);
   try {
+    // The order system's address first: without it nothing is tried, so nothing can be claimed.
+    let orders = null;
+    try { ({ orders } = await getConfig()); } catch { /* not readable now: try again on the next poll */ }
+    if (!orders) return;
     // One order per outage, whatever happens next: a lost answer never makes the phone order again.
     try { localStorage.setItem(WITNESS_DONE, key); } catch { return; /* cannot remember it: do not try */ }
     const orderId = crypto.randomUUID();
-    let ok = false;
-    try { ok = (await postOrder(orderId, menu[0].id)).ok; } catch { ok = false; }
-    const signature = await account.signMessage({ message: witnessMessage({ outageId, orderId, ok }) });
+    const ok = await witnessOrder(orders, orderId, menu[0].id);
+    if (ok === null) return; // the order system answered with a refusal: it runs, there is nothing to witness
+    const signature = await account.signMessage({ message: witnessMessage({ chainId: w.chainId, contract: w.contract, outageId, orderId, ok }) });
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const { status } = await call("/witness", {

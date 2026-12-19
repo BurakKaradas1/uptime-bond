@@ -1,41 +1,50 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { verifyMessage } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { outageToWitness, witnessKey, witnessMessage } from "../screens/phone/witness.js";
+import { orderOutcome, outageToWitness, witnessKey, witnessMessage } from "../screens/phone/witness.js";
 import { inSuffix, witnessText } from "../screens/stage/witness.js";
 import { buildEvidence, createWitness, hashEvidence, serializeEvidence } from "./witness.mjs";
 
 const T0 = 1_797_700_000_000;
+const CHAIN = 10143;
+const BOND = "0x00000000000000000000000000000000000b0bd0";
+const OTHER_BOND = "0x00000000000000000000000000000000000b0bd1";
 const silent = () => {};
 
 function fakeRegistry(addresses) {
   const known = new Set(addresses.map((a) => a.toLowerCase()));
   return { find: (a) => (known.has(a.toLowerCase()) ? { address: a.toLowerCase() } : undefined) };
 }
-async function phone(account, outageId, ok, extra = {}) {
+async function phone(account, outageId, ok, { chainId = CHAIN, contract = BOND } = {}) {
   const orderId = randomUUID();
-  const signature = await account.signMessage({ message: witnessMessage({ outageId, orderId, ok }) });
-  return { address: account.address, outageId, orderId, ok, signature, ...extra };
+  const signature = await account.signMessage({ message: witnessMessage({ chainId, contract, outageId, orderId, ok }) });
+  return { address: account.address, outageId, orderId, ok, signature };
 }
-function setup({ phones = 3, enabled = true, ...extra } = {}) {
-  const accounts = Array.from({ length: phones }, () => privateKeyToAccount(generatePrivateKey()));
-  let t = T0;
+function setup({ phones = 3, enabled = true, accounts, ...extra } = {}) {
+  accounts ??= Array.from({ length: phones }, () => privateKeyToAccount(generatePrivateKey()));
+  const clock = { t: T0 };
   const timers = [];
   const witness = createWitness({
     enabled,
     registry: fakeRegistry(accounts.map((a) => a.address)),
-    now: () => t,
+    chainId: CHAIN,
+    contract: BOND,
+    now: () => clock.t,
     log: silent,
     retryMs: 0,
     setTimer: (fn, ms) => timers.push({ fn, ms }),
     ...extra,
   });
-  return { witness, accounts, timers, outage: { id: 1, openedAt: T0 }, advance: (ms) => { t += ms; } };
+  return { witness, accounts, timers, clock, outage: { id: 1, openedAt: T0 }, advance: (ms) => { clock.t += ms; } };
+}
+async function withDir(fn) {
+  const dir = await mkdtemp(path.join(tmpdir(), "witness-"));
+  try { return await fn(dir, path.join(dir, `${CHAIN}-${BOND}`)); } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
 test("takes one signed result per registered phone and counts the failures", async () => {
@@ -44,10 +53,10 @@ test("takes one signed result per registered phone and counts the failures", asy
   assert.deepEqual((await witness.accept(await phone(a, 1, false), outage)).data, { status: "accepted" });
   await witness.accept(await phone(b, 1, false), outage);
   await witness.accept(await phone(c, 1, true), outage);
-  assert.deepEqual(witness.summary(1), { outageId: 1, total: 3, failed: 2 });
+  assert.deepEqual(witness.summary(outage), { chainId: CHAIN, contract: BOND, outageId: 1, open: true, total: 3, failed: 2 });
   // A second result from the same phone changes nothing, even if it says the opposite.
   assert.deepEqual((await witness.accept(await phone(a, 1, true), outage)).data, { status: "already" });
-  assert.deepEqual(witness.summary(1), { outageId: 1, total: 3, failed: 2 });
+  assert.equal(witness.summary(outage).failed, 2);
 });
 
 test("refuses a forged signature, an unknown phone, another outage and a late result", async () => {
@@ -66,7 +75,14 @@ test("refuses a forged signature, an unknown phone, another outage and a late re
   assert.equal((await witness.accept(await phone(a, 1, false), null)).status, 409);
   advance(120_001);
   assert.equal((await witness.accept(await phone(a, 1, false), outage)).status, 409);
-  assert.deepEqual(witness.summary(1), { outageId: 1, total: 0, failed: 0 });
+  assert.equal(witness.summary(outage).total, 0);
+});
+
+test("a signature made for another contract or chain is refused (a rehearsal result replayed on stage)", async () => {
+  const { witness, accounts, outage } = setup();
+  assert.equal((await witness.accept(await phone(accounts[0], 1, false, { contract: OTHER_BOND }), outage)).status, 401);
+  assert.equal((await witness.accept(await phone(accounts[0], 1, false, { chainId: 31337 }), outage)).status, 401);
+  assert.equal((await witness.accept(await phone(accounts[0], 1, false), outage)).status, 200);
 });
 
 test("rejects bad input without throwing", async () => {
@@ -80,21 +96,69 @@ test("rejects bad input without throwing", async () => {
 });
 
 test("one setting turns it off: nothing accepted, no summary, nothing published", async () => {
-  const { witness, accounts, outage, timers } = setup({ enabled: false });
+  const { witness, accounts, outage, timers } = setup({ enabled: false, chainId: undefined, contract: undefined });
   assert.equal((await witness.accept(await phone(accounts[0], 1, false), outage)).status, 404);
-  assert.equal(witness.summary(1), null);
+  assert.equal(witness.summary(outage), null);
   witness.observe(outage);
   assert.equal(timers.length, 0);
 });
 
+test("the window is open for 2 minutes whatever the vote stage is, and closes when the evidence is written", async () => {
+  const { witness, outage, advance } = setup();
+  assert.equal(witness.summary(outage).open, true);
+  advance(119_000);
+  assert.equal(witness.summary(outage).open, true);
+  await witness.finalize(1);
+  assert.equal(witness.summary(outage).open, false);
+  assert.equal(witness.summary(null).open, false);
+});
+
+test("a result whose signature is checked while the window closes is refused, not half-taken", async () => {
+  await withDir(async (dir) => {
+    const recorded = [];
+    const { witness, accounts, outage } = setup({ dir, record: async (...a) => { recorded.push(a); return "0xtx"; } });
+    await witness.accept(await phone(accounts[0], 1, false), outage);
+    const body = await phone(accounts[1], 1, false);
+    const late = witness.accept(body, outage); // checks the signature (async) ...
+    const closing = witness.finalize(1); // ... while the evidence is written
+    assert.equal((await late).status, 409);
+    await closing;
+    assert.equal(recorded[0][1], 1);
+    assert.equal(witness.summary(outage).total, 1);
+  });
+});
+
+test("accepted results survive a restart", async () => {
+  await withDir(async (dir) => {
+    const first = setup({ dir });
+    for (const a of first.accounts) await first.witness.accept(await phone(a, 1, a === first.accounts[0]), first.outage);
+    const recorded = [];
+    const again = setup({ dir, accounts: first.accounts, record: async (...a) => { recorded.push(a); return "0xtx"; } });
+    assert.deepEqual(again.witness.summary(again.outage), { chainId: CHAIN, contract: BOND, outageId: 1, open: true, total: 3, failed: 2 });
+    // A phone that was taken before the restart is still counted once.
+    assert.deepEqual((await again.witness.accept(await phone(first.accounts[0], 1, false), again.outage)).data, { status: "already" });
+    await again.witness.finalize(1);
+    assert.deepEqual(recorded[0].slice(0, 3), [1, 3, 2]);
+  });
+});
+
+test("a half-written last line does not stop the server", async () => {
+  await withDir(async (dir, home) => {
+    const first = setup({ dir });
+    await first.witness.accept(await phone(first.accounts[0], 1, false), first.outage);
+    await writeFile(path.join(home, "results.jsonl"), `${await readFile(path.join(home, "results.jsonl"), "utf8")}{"outageId":1,"addr`);
+    const again = setup({ dir, accounts: first.accounts });
+    assert.equal(again.witness.summary(again.outage).total, 1);
+  });
+});
+
 test("publishes the evidence when the window closes, once, and records its hash", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "witness-"));
-  try {
+  await withDir(async (dir, home) => {
     const recorded = [];
     const { witness, accounts, outage, timers, advance } = setup({
       dir,
       record: async (...args) => { recorded.push(args); return "0xtx"; },
-      isRecorded: async () => false,
+      recordedHash: async () => null,
     });
     for (const [i, a] of accounts.entries()) await witness.accept(await phone(a, 1, i !== 2), outage);
     advance(30_000);
@@ -108,35 +172,61 @@ test("publishes the evidence when the window closes, once, and records its hash"
     // The third phone said its order did not go through.
     assert.deepEqual(recorded[0], [1, 3, 1, hashEvidence(bytes)]);
     const evidence = JSON.parse(bytes);
-    assert.equal(evidence.total, 3);
-    assert.equal(evidence.failed, 1);
+    assert.deepEqual([evidence.chainId, evidence.contract, evidence.total, evidence.failed], [CHAIN, BOND, 3, 1]);
     // Anyone can check every signature in the file again.
     for (const r of evidence.results) {
-      assert.ok(await verifyMessage({ address: r.address, message: witnessMessage({ outageId: 1, orderId: r.orderId, ok: r.ok }), signature: r.signature }));
+      const message = witnessMessage({ chainId: evidence.chainId, contract: evidence.contract, outageId: 1, orderId: r.orderId, ok: r.ok });
+      assert.ok(await verifyMessage({ address: r.address, message, signature: r.signature }));
     }
-    assert.deepEqual(await readdir(dir), ["outage-1.json"]);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+    assert.deepEqual((await readdir(home)).sort(), ["outage-1.json", "results.jsonl"]);
+  });
 });
 
-test("after a restart it leaves an already recorded outage and its file alone", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "witness-"));
-  try {
-    let records = 0;
-    const { witness, accounts, outage } = setup({ dir, record: async () => { records++; }, isRecorded: async () => true });
+test("files are kept apart per contract, so a new contract's outage 1 starts empty", async () => {
+  await withDir(async (dir) => {
+    const first = setup({ dir });
+    await first.witness.accept(await phone(first.accounts[0], 1, false), first.outage);
+    const other = setup({ dir, accounts: first.accounts, contract: OTHER_BOND });
+    assert.equal(other.witness.summary(other.outage).total, 0);
+    assert.equal(other.witness.summary(other.outage).contract, OTHER_BOND);
+  });
+});
+
+test("when the record went through but its answer was lost, the retry publishes the file instead of giving up", async () => {
+  await withDir(async (dir, home) => {
+    let onChain = null;
+    const { witness, accounts, outage } = setup({
+      dir,
+      recordedHash: async () => onChain,
+      record: async (_id, _t, _f, hash) => { onChain = hash; throw new Error("receipt timeout"); },
+    });
     await witness.accept(await phone(accounts[0], 1, false), outage);
-    assert.equal(await witness.finalize(1), null);
+    const result = await witness.finalize(1);
+    assert.equal(result.hash, onChain);
+    assert.deepEqual((await readdir(home)).sort(), ["outage-1.json", "results.jsonl"]);
+  });
+});
+
+test("after a restart an outage already on chain gets its file back; another hash leaves it alone", async () => {
+  await withDir(async (dir, home) => {
+    const first = setup({ dir });
+    await first.witness.accept(await phone(first.accounts[0], 1, false), first.outage);
+    const bytes = serializeEvidence(buildEvidence({ chainId: CHAIN, contract: BOND, outageId: 1 }, [...(await readFile(path.join(home, "results.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l))]));
+    let records = 0;
+    const same = setup({ dir, accounts: first.accounts, record: async () => { records++; }, recordedHash: async () => hashEvidence(bytes) });
+    assert.ok(await same.witness.finalize(1));
     assert.equal(records, 0);
-    assert.deepEqual(await readdir(dir).catch(() => []), []);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+    assert.equal(await readFile(path.join(home, "outage-1.json"), "utf8"), bytes);
+    await rm(path.join(home, "outage-1.json"));
+    const other = setup({ dir, accounts: first.accounts, record: async () => { records++; }, recordedHash: async () => `0x${"ab".repeat(32)}` });
+    assert.equal(await other.witness.finalize(1), null);
+    assert.equal(records, 0);
+    assert.deepEqual(await readdir(home), ["results.jsonl"]);
+  });
 });
 
 test("a failed record is tried again; the file gets its public name only after it is on chain", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "witness-"));
-  try {
+  await withDir(async (dir, home) => {
     let calls = 0;
     const lines = [];
     const { witness, accounts, outage } = setup({
@@ -148,11 +238,9 @@ test("a failed record is tried again; the file gets its public name only after i
     const result = await witness.finalize(1);
     assert.equal(calls, 3);
     assert.equal(result.tx, "0xtx");
-    assert.deepEqual(await readdir(dir), ["outage-1.json"]);
+    assert.deepEqual((await readdir(home)).sort(), ["outage-1.json", "results.jsonl"]);
     assert.equal(lines.filter((l) => l.includes("Too Many Requests")).length, 2);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test("gives up quietly when the chain keeps failing", async () => {
@@ -161,25 +249,46 @@ test("gives up quietly when the chain keeps failing", async () => {
   assert.equal(await witness.finalize(1), null);
 });
 
+test("phones' witness orders are known, so the stage can leave them out", async () => {
+  const { witness, accounts, outage } = setup();
+  const body = await phone(accounts[0], 1, true);
+  await witness.accept(body, outage);
+  assert.equal(witness.isWitnessOrder(body.orderId), true);
+  assert.equal(witness.isWitnessOrder(randomUUID()), false);
+});
+
 test("the evidence file is the same bytes for the same results, in any order", async () => {
   const results = [
     { address: "0xbb", orderId: "2", ok: true, signature: "0x2" },
     { address: "0xaa", orderId: "1", ok: false, signature: "0x1" },
   ];
-  const a = serializeEvidence(buildEvidence(1, results));
-  const b = serializeEvidence(buildEvidence(1, [...results].reverse()));
+  const at = { chainId: CHAIN, contract: BOND, outageId: 1 };
+  const a = serializeEvidence(buildEvidence(at, results));
+  const b = serializeEvidence(buildEvidence(at, [...results].reverse()));
   assert.equal(a, b);
   assert.notEqual(hashEvidence(a), hashEvidence(a.replace('"ok": false', '"ok": true')));
 });
 
-test("phone: witnesses only an open outage, only when the server has it on, once", () => {
-  const open = { env: "stage", witness: { outageId: 4, total: 0, failed: 0 }, outage: { id: 4, status: "open" } };
-  assert.equal(outageToWitness(open, null), 4);
-  assert.equal(outageToWitness(open, witnessKey(open, 4)), null);
-  assert.equal(outageToWitness({ ...open, witness: null }, null), null);
-  assert.equal(outageToWitness({ ...open, outage: { id: 4, status: "down" } }, null), null);
-  assert.equal(outageToWitness({ ...open, env: "rehearsal" }, witnessKey(open, 4)), 4);
+test("phone: witnesses while the server's window is open, in any vote stage, once per contract and outage", () => {
+  const w = { chainId: CHAIN, contract: BOND, outageId: 4, open: true, total: 0, failed: 0 };
+  const state = (witness, status = "down") => ({ env: "stage", witness, outage: { id: 4, status } });
+  assert.equal(outageToWitness(state(w, "open"), null), 4);
+  assert.equal(outageToWitness(state(w, "down"), null), 4); // the second vote came before the phone looked
+  assert.equal(outageToWitness(state(w), witnessKey(w)), null);
+  assert.equal(outageToWitness(state({ ...w, open: false }), null), null);
+  assert.equal(outageToWitness(state(null), null), null);
+  // A new contract starts again at outage 1: a phone that witnessed outage 4 of the old one still tries.
+  assert.equal(outageToWitness(state({ ...w, contract: OTHER_BOND }), witnessKey(w)), 4);
   assert.equal(outageToWitness(null, null), null);
+});
+
+test("phone: only an answer that says something about an outage is signed", () => {
+  assert.equal(orderOutcome({ status: 200, accepted: true }), true);
+  assert.equal(orderOutcome({ status: 200, accepted: false }), false);
+  assert.equal(orderOutcome({ error: true }), false);
+  assert.equal(orderOutcome({ status: 502 }), false);
+  assert.equal(orderOutcome({ status: 400 }), null);
+  assert.equal(orderOutcome({ status: 429 }), null);
 });
 
 test("projector: 'X telefonun Y'sinde sipariş geçmedi', hidden under 10 results", () => {

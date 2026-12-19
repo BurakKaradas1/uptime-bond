@@ -7,11 +7,14 @@
 // so phones do not try and the projector shows no box.
 //
 // Wiring in the server (#7), roughly:
-//   const witness = createWitness({ enabled: process.env.WITNESS !== "off", registry, dir, record, isRecorded });
+//   const witness = createWitness({ enabled: process.env.WITNESS !== "off", registry, chainId, contract: uptimeBond,
+//     dir: data("witness"), ...witnessLogRecorder({ publicClient, write, address: witnessLog, uptimeBond }) });
 //   POST /witness  → const { status, data } = await witness.accept(body, currentOutage); send(status, data)
-//   GET /state     → witness.observe(currentOutage); state.witness = witness.summary(currentOutage?.id)
-// where currentOutage is { id, openedAt } (openedAt in ms) or null.
+//   GET /state     → witness.observe(currentOutage); state.witness = witness.summary(currentOutage)
+//   stage feed     → leave out orders where witness.isWitnessOrder(orderId), like the watchers' test orders
+// where currentOutage is { id, openedAt } (openedAt in ms) of the last outage, whatever its status, or null.
 import { createHash } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isAddress, verifyMessage } from "viem";
@@ -20,6 +23,7 @@ import { witnessMessage } from "../screens/phone/witness.js";
 export const ACCEPT_MS = 120_000; // results are taken for 2 minutes after the outage opened
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ZERO_HASH = `0x${"0".repeat(64)}`;
 
 export const WITNESS_LOG_ABI = [
   {
@@ -49,16 +53,19 @@ export const WITNESS_LOG_ABI = [
       ],
     }],
   },
+  { type: "function", name: "uptimeBond", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] },
 ];
 
 /** The evidence file: every accepted, signed result, sorted, so anyone can check each signature again. */
-export function buildEvidence(outageId, results) {
+export function buildEvidence({ chainId, contract, outageId }, results) {
   const sorted = [...results].sort((a, b) => a.address.localeCompare(b.address));
   return {
     version: 1,
+    chainId,
+    contract: contract.toLowerCase(),
     outageId,
     note: "Salon tanığı: her telefon kendi sipariş denemesini imzaladı. Yalnız kanıttır, karara ve ödemeye etkisi yoktur.",
-    message: "Kesinti Kefili tanik\\nkesinti <outageId>\\nsiparis <orderId>\\n<gecti|gecmedi>",
+    message: "Kesinti Kefili tanik\\nzincir <chainId>\\nkontrat <contract>\\nkesinti <outageId>\\nsiparis <orderId>\\n<gecti|gecmedi>",
     total: sorted.length,
     failed: sorted.filter((r) => !r.ok).length,
     results: sorted.map(({ address, orderId, ok, signature }) => ({ address, orderId, ok, signature })),
@@ -70,9 +77,11 @@ export const hashEvidence = (bytes) => `0x${createHash("sha256").update(bytes).d
 export function createWitness({
   enabled = true,
   registry,
-  dir = null,
+  chainId,
+  contract, // the UptimeBond address: results, files and the done-key of phones belong to it
+  dir = null, // results are kept here as they come, so a restart loses none; evidence files go here too
   record = null, // async (outageId, total, failed, hash) => tx hash
-  isRecorded = null, // async (outageId) => boolean
+  recordedHash = null, // async (outageId) => the hash on chain, or null
   acceptMs = ACCEPT_MS,
   retries = 3,
   retryMs = 10_000,
@@ -80,14 +89,37 @@ export function createWitness({
   log = console.log,
   setTimer = (fn, ms) => setTimeout(fn, ms),
 }) {
+  if (enabled && (!Number.isInteger(chainId) || typeof contract !== "string" || !isAddress(contract, { strict: false }))) {
+    throw new Error("witness needs the chain id and the UptimeBond address");
+  }
+  const bond = contract?.toLowerCase();
+  const home = dir && bond ? path.join(dir, `${chainId}-${bond}`) : null;
+  const resultsFile = home && path.join(home, "results.jsonl");
   const outages = new Map(); // outageId -> Map(address -> result)
+  const witnessOrders = new Set();
   const scheduled = new Set();
-  const finished = new Map(); // outageId -> { hash, tx } | null
+  const running = new Map();
 
   const resultsOf = (id) => {
     if (!outages.has(id)) outages.set(id, new Map());
     return outages.get(id);
   };
+  const keep = (r) => {
+    const results = resultsOf(r.outageId);
+    if (!results.has(r.address)) results.set(r.address, r);
+    witnessOrders.add(r.orderId);
+  };
+
+  // Results accepted before a restart. A broken last line (power cut while writing) is skipped.
+  if (enabled && resultsFile) {
+    let text = "";
+    try { text = readFileSync(resultsFile, "utf8"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    for (const line of text.split("\n")) {
+      try { if (line) keep(JSON.parse(line)); } catch { /* half-written line */ }
+    }
+  }
+
+  const windowOpen = (outage) => Boolean(outage) && now() - outage.openedAt <= acceptMs;
 
   /** Checks one phone's signed result. Returns { status, data } for the HTTP answer. */
   async function accept(body, outage) {
@@ -100,15 +132,24 @@ export function createWitness({
       if (typeof ok !== "boolean") return { status: 400, data: { error: "ok" } };
       if (typeof signature !== "string") return { status: 400, data: { error: "signature" } };
       // Only the outage that is running now, and only while its window is open.
-      if (!outage || outage.id !== outageId || now() - outage.openedAt > acceptMs) return { status: 409, data: { error: "outage" } };
+      const late = () => !outage || outage.id !== outageId || !windowOpen(outage) || running.has(outageId);
+      if (late()) return { status: 409, data: { error: "outage" } };
       const customer = registry.find(address);
       if (!customer) return { status: 403, data: { error: "unknown" } };
-      const valid = await verifyMessage({ address, message: witnessMessage({ outageId, orderId, ok }), signature }).catch(() => false);
+      const message = witnessMessage({ chainId, contract: bond, outageId, orderId, ok });
+      const valid = await verifyMessage({ address, message, signature }).catch(() => false);
       if (!valid) return { status: 401, data: { error: "signature" } };
-      const results = resultsOf(outageId);
+      // The window may have closed while the signature was checked: then the evidence is already being written.
+      if (late()) return { status: 409, data: { error: "outage" } };
       // One result per phone: the first one stays, a repeat (a retry after a lost answer) changes nothing.
-      if (results.has(customer.address)) return { status: 200, data: { status: "already" } };
-      results.set(customer.address, { address: customer.address, orderId, ok, signature });
+      if (resultsOf(outageId).has(customer.address)) return { status: 200, data: { status: "already" } };
+      const result = { outageId, address: customer.address, orderId, ok, signature };
+      // On disk before the answer: an accepted result survives a restart.
+      if (resultsFile) {
+        mkdirSync(home, { recursive: true });
+        appendFileSync(resultsFile, `${JSON.stringify(result)}\n`);
+      }
+      keep(result);
       return { status: 200, data: { status: "accepted" } };
     } catch (error) {
       log(`witness result not taken: ${error.message}`);
@@ -117,12 +158,22 @@ export function createWitness({
   }
 
   /** For /state: null when the witness is off, so phones and the projector leave it alone. */
-  function summary(outageId) {
+  function summary(outage) {
     if (!enabled) return null;
-    if (outageId == null) return { outageId: null, total: 0, failed: 0 };
-    const results = [...resultsOf(outageId).values()];
-    return { outageId, total: results.length, failed: results.filter((r) => !r.ok).length };
+    const id = outage?.id ?? null;
+    const results = id == null ? [] : [...resultsOf(id).values()];
+    return {
+      chainId,
+      contract: bond,
+      outageId: id,
+      open: windowOpen(outage) && !running.has(id),
+      total: results.length,
+      failed: results.filter((r) => !r.ok).length,
+    };
   }
+
+  /** Phones' own witness orders, kept off the stage feed like the watchers' test orders. */
+  const isWitnessOrder = (orderId) => witnessOrders.has(orderId);
 
   /** The server calls this with the current outage; the evidence is published when the window closes. */
   function observe(outage) {
@@ -132,7 +183,6 @@ export function createWitness({
   }
 
   /** Writes the evidence file and records it on chain. Never throws; tries again a few times. Runs once per outage. */
-  const running = new Map();
   function finalize(outageId) {
     if (!running.has(outageId)) running.set(outageId, finalizeOnce(outageId));
     return running.get(outageId);
@@ -141,56 +191,69 @@ export function createWitness({
     const results = [...resultsOf(outageId).values()];
     if (results.length === 0) {
       log(`witness ${outageId}: no results, nothing to record`);
-      finished.set(outageId, null);
       return null;
     }
-    const evidence = buildEvidence(outageId, results);
+    const evidence = buildEvidence({ chainId, contract: bond, outageId }, results);
     const bytes = serializeEvidence(evidence);
     const hash = hashEvidence(bytes);
+    const file = home && path.join(home, `outage-${outageId}.json`);
+    const publish = async () => {
+      if (!file) return;
+      await mkdir(home, { recursive: true });
+      await writeFile(`${file}.tmp`, bytes);
+      await rename(`${file}.tmp`, file);
+    };
     for (let attempt = 1; attempt <= retries; attempt++) {
       try {
-        // Already on chain (a restarted server): leave the published file as it is.
-        if (isRecorded && (await isRecorded(outageId))) {
-          log(`witness ${outageId}: already recorded on chain, file left as it is`);
-          finished.set(outageId, null);
-          return null;
-        }
-        let file = null;
-        if (dir) {
-          await mkdir(dir, { recursive: true });
-          file = path.join(dir, `outage-${outageId}.json`);
-          await writeFile(`${file}.tmp`, bytes);
+        const onChain = recordedHash ? await recordedHash(outageId) : null;
+        if (onChain && onChain !== ZERO_HASH) {
+          // Recorded before: by an earlier try whose answer was lost, or before a restart. The same results give
+          // the same bytes, so the file can take its name. Anything else is left as it is.
+          if (onChain.toLowerCase() !== hash) {
+            log(`witness ${outageId}: chain has another hash (${onChain}), file left as it is`);
+            return null;
+          }
+          await publish();
+          log(`witness ${outageId}: already on chain, file published`);
+          return { hash, tx: null, file, total: evidence.total, failed: evidence.failed };
         }
         const tx = record ? await record(outageId, evidence.total, evidence.failed, hash) : null;
         // The file takes its public name only once its hash is on chain (or when there is no chain).
-        if (file) await rename(`${file}.tmp`, file);
+        await publish();
         log(`witness ${outageId}: ${evidence.failed}/${evidence.total} failed, ${hash}${tx ? ` (${tx})` : ""}`);
-        const result = { hash, tx, file, total: evidence.total, failed: evidence.failed };
-        finished.set(outageId, result);
-        return result;
+        return { hash, tx, file, total: evidence.total, failed: evidence.failed };
       } catch (error) {
         log(`witness ${outageId} not recorded (try ${attempt}/${retries}): ${error.shortMessage ?? error.message}`);
         if (attempt < retries) await sleep(retryMs);
       }
     }
-    finished.set(outageId, null);
     return null;
   }
 
-  return { enabled, accept, summary, observe, finalize };
+  return { enabled, accept, summary, observe, finalize, isWitnessOrder };
 }
 
 /**
  * WitnessLog over viem. Pass `write` to send through the server's own transaction queue (one wallet,
- * one nonce sequence); otherwise a wallet client is used directly.
+ * one nonce sequence); otherwise a wallet client is used directly. Refuses to record into a WitnessLog
+ * that belongs to another UptimeBond.
  */
-export function witnessLogRecorder({ publicClient, walletClient = null, write = null, address }) {
+export function witnessLogRecorder({ publicClient, walletClient = null, write = null, address, uptimeBond }) {
+  const read = (functionName, args = []) => publicClient.readContract({ address, abi: WITNESS_LOG_ABI, functionName, args });
+  let checked = false;
+  const ensureBond = async () => {
+    if (checked) return;
+    const owner = await read("uptimeBond");
+    if (owner.toLowerCase() !== uptimeBond.toLowerCase()) throw new Error(`WitnessLog ${address} belongs to UptimeBond ${owner}, not ${uptimeBond}`);
+    checked = true;
+  };
   return {
-    isRecorded: async (outageId) => {
-      const r = await publicClient.readContract({ address, abi: WITNESS_LOG_ABI, functionName: "resultOf", args: [BigInt(outageId)] });
-      return /[1-9a-f]/i.test(r.evidenceHash.slice(2));
+    recordedHash: async (outageId) => {
+      await ensureBond();
+      return (await read("resultOf", [BigInt(outageId)])).evidenceHash;
     },
     record: async (outageId, total, failed, hash) => {
+      await ensureBond();
       const args = [BigInt(outageId), total, failed, hash];
       if (write) return write({ address, abi: WITNESS_LOG_ABI, functionName: "record", args });
       const { request } = await publicClient.simulateContract({ address, abi: WITNESS_LOG_ABI, functionName: "record", args, account: walletClient.account });
