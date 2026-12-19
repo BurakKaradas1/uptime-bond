@@ -7,6 +7,14 @@ export const CHAIN_ID = 10143;
 export const EXPLORER = "https://testnet.monadvision.com";
 /** deployments.json lives at the repo root, shared with the server, watchers and screens (see SPEC.md). */
 export const DEPLOYMENTS_FILE = path.resolve(__dirname, "..", "..", "deployments.json");
+/** Local test chains write here instead (data/ is git-ignored), so a local run never replaces a testnet address. */
+export const LOCAL_DEPLOYMENTS_FILE = path.resolve(__dirname, "..", "..", "data", "deployments.local.json");
+
+export const deploymentsFile = (chainId: number) => (chainId === CHAIN_ID ? DEPLOYMENTS_FILE : LOCAL_DEPLOYMENTS_FILE);
+
+export async function connectedChainId() {
+  return (await hre.viem.getPublicClient()).getChainId();
+}
 
 export type Env = "rehearsal" | "stage";
 export type Deployment = { chainId: number; uptimeBond: Address; block: number };
@@ -32,19 +40,27 @@ export function addressEnv(name: string): Address {
   return getAddress(requireEnv(name));
 }
 
-export function readDeployments(): Partial<Record<Env, Deployment>> {
-  if (!fs.existsSync(DEPLOYMENTS_FILE)) return {};
-  return JSON.parse(fs.readFileSync(DEPLOYMENTS_FILE, "utf8"));
+export function readDeployments(chainId: number): Partial<Record<Env, Deployment>> {
+  const file = deploymentsFile(chainId);
+  if (!fs.existsSync(file)) return {};
+  return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
 export function writeDeployment(env: Env, deployment: Deployment) {
-  const all = { ...readDeployments(), [env]: deployment };
-  fs.writeFileSync(DEPLOYMENTS_FILE, JSON.stringify(all, null, 2) + "\n");
+  const file = deploymentsFile(deployment.chainId);
+  const all = { ...readDeployments(deployment.chainId), [env]: deployment };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(all, null, 2) + "\n");
+  return file;
 }
 
+/** The recorded contract, after checking that it belongs to the chain we are connected to. */
 export async function bondContract(env: Env) {
-  const d = readDeployments()[env];
-  if (!d) throw new Error(`No ${env} contract in deployments.json. Run deploy first.`);
+  const chainId = await connectedChainId();
+  const file = path.relative(process.cwd(), deploymentsFile(chainId));
+  const d = readDeployments(chainId)[env];
+  if (!d) throw new Error(`No ${env} contract in ${file} for chain ${chainId}. Did you forget --network monadTestnet? Otherwise run deploy first.`);
+  if (d.chainId !== chainId) throw new Error(`${file} says ${env} is on chain ${d.chainId}, but this network is chain ${chainId}.`);
   return hre.viem.getContractAt("UptimeBond", d.uptimeBond);
 }
 
